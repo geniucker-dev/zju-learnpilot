@@ -4227,7 +4227,7 @@ def course_path_arguments(parser):
 
 
 def classroom_filters(parser):
-    parser.add_argument("--mine", action="store_true", help="仅选择「我的课程」（默认全部可见课程）")
+    parser.add_argument("--mine", action="store_true", help="启用网页「仅展示我的课程」筛选（默认关闭，显示全部可见课程）")
     parser.add_argument("--has-tasks", action="store_true", help="仅选择任务数大于 0 的课程")
 
 
