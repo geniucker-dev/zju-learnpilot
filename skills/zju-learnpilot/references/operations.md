@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 发现本地课程 | `classroom courses --local --json` / `lms courses --local --json` | 离线只读，可加 `--library` |
 | 查看本地堂次 | `classroom subs --course-dir DIR --json` | 离线只读 |
-| 查看智云个人课程 | `classroom courses --json` | 联网认证；可加 `--has-tasks` |
+| 查看智云全部可见课程 | `classroom courses --json` | 联网只读，默认对应网页「全部课程」 |
 | 找远端课程/堂次 | `classroom search 关键词`、`classroom subs --course ID --json` | 联网只读 |
 | 查看 LMS 课程 | `lms courses --json`，往年加 `--all` | 联网只读；ID 与智云不同 |
 | 查看待办、活动 | `lms todo --json`、`lms activities ID --json` | 联网只读 |
@@ -23,6 +23,8 @@
 ## 选择目录与下载范围
 
 `--library` 是课程目录的直接父目录，`--course-dir` 是实际课程目录，两者互斥。已初始化目录从 `course.json` 推断课程 ID；首次写入需要 ID。多课程同步用多个 ID 和 `--library`；只有用户明确要求全部课程时才用 `--all`。单项资料可按 `--days N`，但它与具体课程选择互斥。
+
+智云 `classroom courses` 和 `classroom sync --all` 使用相同范围。用户要求「我的课程」时加 `--mine`，只看有任务的课程时加 `--has-tasks`。两项可合用，预览列表与批量同步时沿用相同筛选。指定 ID、`--course-dir` 或 `--local` 时不传这两项。
 
 对用户自建的混合资料目录，沿用其选择的位置。课程改名不改变身份或已登记路径。重复 ID、平台冲突或损坏状态应报告并保留现场，不自行删除或接管文件。
 

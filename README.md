@@ -102,7 +102,7 @@ zju-learnpilot/
 | `lms forum list/read/post/reply …` | 讨论区查询、发帖和回复 |
 | `lms upload 文件…` | 上传附件 |
 | `lms submit 活动ID --file 文件… [-y] [--draft]` | 交作业；默认确认，截止时拦截 |
-| `classroom courses [--has-tasks] [--json]` | 智云个人课程，ID 与 LMS 不同 |
+| `classroom courses [--mine] [--has-tasks] [--json]` | 智云全部可见课程，ID 与 LMS 不同 |
 | `classroom search 关键词 [--teacher 教师]` | 搜索远端课程 |
 | `classroom subs --course ID [--json]` | 远端堂次 |
 | `classroom day [YYYY-MM-DD] [--days N]` | 截至该日的最近 N 天课堂 |
@@ -111,6 +111,8 @@ zju-learnpilot/
 | `classroom ppt/transcript/recording/recording-audio` | 单独获取某类资料，同时更新课程元数据 |
 | `classroom context` | 完全离线的近似上下文定位 |
 | `classroom recording-frame` | 本地优先，远端 Range 按需取帧 |
+
+智云的 `classroom courses` 和 `classroom sync --all` 默认覆盖网页「全部课程」。两者都可加 `--mine` 限定「我的课程」，加 `--has-tasks` 限定任务数大于 0，两项可组合使用。这些筛选不适用于本地查询或指定课程同步。
 
 所有智云资料命令都在 `classroom` 下。批量同步必须选择课程或明确 `--all`；不接受名称片段作为同步 ID。单项命令支持 `--course ID --sub ID…` 或 `--days N`，未指定课程时默认今天。`--days` 与课程选择互斥，`--sub` 必须搭配课程 ID 或课程目录。
 
@@ -139,7 +141,8 @@ zju-learnpilot/
 
 ```bash
 ./zju.py classroom sync 89253 89418 --library ~/ZJU-Courses/classroom --recording-audio -j 32
-./zju.py classroom sync --all
+./zju.py classroom sync --all         # 全部可见课程
+./zju.py classroom sync --all --mine  # 仅我的课程（原默认范围）
 ./zju.py lms sync 123456 --library ~/ZJU-Courses/lms
 ./zju.py lms sync --all --videos --max-size 0
 ```

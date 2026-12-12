@@ -73,6 +73,52 @@ class Architecture(unittest.TestCase):
             self.assertEqual(self.invoke('classroom','transcript','--course','1')[0],0)
             self.assertEqual(command.call_args.args[0].format,'md')
 
+    def test_classroom_list_and_sync_share_remote_scope(self):
+        client = zju.Zju.__new__(zju.Zju)
+        rows = [dict(Id=i, Title=str(i), Type="multi", progress=dict(subjectNum=i % 2))
+                for i in range(1, 5)]
+
+        def response(url, *, headers, params):
+            data = rows[:2] if params["force_mycourse"] else rows
+            return dict(code=1000, params=dict(result=dict(data=data, total=len(data))))
+
+        with mock.patch.object(client, "ensure"), mock.patch.object(client, "bearer", return_value={}), \
+                mock.patch.object(client, "get", side_effect=response), \
+                mock.patch.object(client, "json", side_effect=lambda data, label: data), \
+                mock.patch.object(client, "course_subs", return_value=[]) as subs, \
+                mock.patch.object(zju, "Zju", return_value=client):
+            for flags, ids in [((), [1, 2, 3, 4]), (("--mine",), [1, 2]),
+                               (("--has-tasks",), [1, 3]), (("--mine", "--has-tasks"), [1])]:
+                with self.subTest(flags=flags):
+                    code, out, err = self.invoke("classroom", "courses", *flags, "--json")
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual([row["course_id"] for row in json.loads(out)], ids)
+                    subs.reset_mock()
+                    code, _, err = self.invoke("classroom", "sync", "--all", *flags,
+                                               "--dry-run", "--library", self.root)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(subs.call_args_list, [mock.call(cid) for cid in ids])
+
+    def test_explicit_course_with_missing_or_unsupported_type(self):
+        client = mock.Mock()
+        client.course_subs.return_value = []
+        client.classroom_courses.return_value = [
+            dict(course_id=3, title="未注明类型", type=""),
+            dict(course_id=4, title="其他类型", type="other"),
+        ]
+        with mock.patch.object(zju, "Zju", return_value=client):
+            code, _, err = self.invoke("classroom", "sync", "3", "4", "--dry-run", "--library", self.root)
+            self.assertEqual(code, 2, err)
+            self.assertIn("[失败] 其他类型", err)
+            client.course_subs.assert_called_once_with(3)
+
+    def test_classroom_filters_require_remote_list_or_bulk_sync(self):
+        with mock.patch.object(zju, "Zju", side_effect=AssertionError("unexpected API access")):
+            for flag in ("--mine", "--has-tasks"):
+                for args in [("courses", "--local"), ("sync", "1"), ("sync", "--course-dir", self.root),
+                             ("sync", "--all", "1"), ("sync", "--all", "--course-dir", self.root)]:
+                    self.assertNotEqual(self.invoke("classroom", *args, flag)[0], 0)
+
     def test_local_discovery_identity_collision_and_cwd(self):
         a=self.root/'library'/'arbitrary';initialize(zju,a,1)
         b=a.parent/'same display';initialize(zju,b,2)

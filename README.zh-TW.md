@@ -96,7 +96,7 @@ zju-learnpilot/
 | `lms forum list/read/post/reply …` | 查詢討論區、發文及回覆 |
 | `lms upload 檔案…` | 上傳附件 |
 | `lms submit 活動ID --file 檔案… [-y] [--draft]` | 交作業；預設確認，截止時阻擋 |
-| `classroom courses [--has-tasks] [--json]` | 智雲個人課程；ID 與 LMS 不同 |
+| `classroom courses [--mine] [--has-tasks] [--json]` | 智雲全部可見課程；ID 與 LMS 不同 |
 | `classroom search 關鍵字 [--teacher 教師]` | 搜尋遠端課程 |
 | `classroom subs --course ID [--json]` | 遠端堂次 |
 | `classroom day [YYYY-MM-DD] [--days N]` | 截至該日最近 N 天課堂 |
@@ -105,6 +105,8 @@ zju-learnpilot/
 | `classroom ppt/transcript/recording/recording-audio` | 個別取得資料，同時更新課程中繼資料 |
 | `classroom context` | 完全離線的近似上下文定位 |
 | `classroom recording-frame` | 本機優先，遠端 Range 按需取幀 |
+
+智雲的 `classroom courses` 與 `classroom sync --all` 預設涵蓋網頁「全部課程」。兩者都可加 `--mine` 限定「我的課程」，加 `--has-tasks` 限定任務數大於 0，兩項可合用。這些篩選不適用於本機查詢或指定課程同步。
 
 所有智雲資料命令都在 `classroom` 下。批次同步必須指定 ID 或明確 `--all`，不接受名稱片段作為同步 ID。個別命令支援 `--course ID --sub ID…` 或 `--days N`，未選課程時預設今天。`--days` 與課程選擇互斥，`--sub` 必須搭配課程 ID 或課程目錄。詳細參數見各命令 `--help`。
 
@@ -133,7 +135,8 @@ zju-learnpilot/
 
 ```bash
 ./zju.py classroom sync 89253 89418 --library ~/ZJU-Courses/classroom --recording-audio -j 32
-./zju.py classroom sync --all
+./zju.py classroom sync --all         # 全部可見課程
+./zju.py classroom sync --all --mine  # 僅我的課程（原預設範圍）
 ./zju.py lms sync 123456 --library ~/ZJU-Courses/lms
 ./zju.py lms sync --all --videos --max-size 0
 ```

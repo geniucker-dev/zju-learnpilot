@@ -555,7 +555,7 @@ class AudioCommands(unittest.TestCase):
         client.course_subs.return_value = [sub]
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "new"
-            args = self.args(root, course=[], recording_audio=True, recording=False, format="md", jobs=3)
+            args = self.args(root, course=[], mine=False, has_tasks=False, recording_audio=True, recording=False, format="md", jobs=3)
             with mock.patch.object(zju, "Zju", return_value=client), \
                     mock.patch.object(zju, "transcript_one"), mock.patch.object(zju, "ppt_one"), \
                     mock.patch.object(zju, "audio_subs", return_value=0) as audio:

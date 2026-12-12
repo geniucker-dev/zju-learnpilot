@@ -25,7 +25,7 @@ class Offline(unittest.TestCase):
         self.assertEqual([c["task_count"] for c in courses], [8, 0])
         self.assertEqual([c["course_id"] for c in courses], [10, 11])
         self.assertEqual([call.kwargs["params"]["nowpage"] for call in get.call_args_list], [1, 2])
-        self.assertTrue(all(call.kwargs["params"]["force_mycourse"] == 1 for call in get.call_args_list))
+        self.assertTrue(all(call.kwargs["params"]["force_mycourse"] == 0 for call in get.call_args_list))
         with mock.patch.object(z, "ensure"), mock.patch.object(z, "bearer", return_value={}), \
                 mock.patch.object(z, "get"), mock.patch.object(z, "json", return_value=pages[0]):
             with self.assertRaisesRegex(zju.ZjuError, "分页重复"):
@@ -47,7 +47,7 @@ class Offline(unittest.TestCase):
             output = io.StringIO()
             with mock.patch.object(zju, "Zju") as client, contextlib.redirect_stdout(output):
                 client.return_value.classroom_courses.return_value = rows
-                zju.cmd_classroom(SimpleNamespace(action="courses", has_tasks=has_tasks, json=True))
+                zju.cmd_classroom(SimpleNamespace(action="courses", mine=False, has_tasks=has_tasks, json=True))
             self.assertEqual(json.loads(output.getvalue()), want)
 
     def test_classroom_sync_workers_and_incremental(self):
@@ -152,7 +152,7 @@ class Offline(unittest.TestCase):
         client.classroom_courses.return_value = [{"course_id": 1, "title": "课程", "type": "multi"}]
         client.course_subs.return_value = [dict(course_id=1, sub_id=1, course_name="课程", sub_name="第一堂")]
         with tempfile.TemporaryDirectory() as d:
-            args = Namespace(library=d, course_dir=None, all=True, course=[], recording_audio=False, dry_run=False, force=False, jobs=1, recording=True,
+            args = Namespace(library=d, course_dir=None, all=True, mine=False, has_tasks=False, course=[], recording_audio=False, dry_run=False, force=False, jobs=1, recording=True,
                              format="md", dedup=False, keep_images=False, max_size=0)
             with patch.object(zju, "Zju", return_value=client), \
                     patch.object(zju, "transcript_one", side_effect=zju.ZjuError("转写失败")), \

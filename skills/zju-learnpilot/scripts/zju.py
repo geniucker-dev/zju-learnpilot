@@ -627,15 +627,15 @@ class Zju:
         return self.json(self.get("https://classroom.zju.edu.cn/userapi/v1/infosimple",
                                   headers=self.bearer()), "infosimple")["params"]
 
-    def classroom_courses(self) -> list[dict]:
-        """智云「我的课程」，任务数沿用网页的 progress.subjectNum。"""
+    def classroom_courses(self, *, mine=False) -> list[dict]:
+        """智云「全部课程」，mine 对应网页的「仅展示我的课程」。"""
         self.ensure(need_classroom=True)
         out, seen, page = [], set(), 1
         while True:
             j = self.json(self.get(
                 "https://education.cmc.zju.edu.cn/personal/courseapi/vlabpassportapi/v1/account-profile/course",
                 headers=self.bearer(), params={"nowpage": page, "per-page": 100,
-                                              "force_mycourse": 1, "type": "", "model": "", "search": ""}),
+                                              "force_mycourse": int(mine), "type": "", "model": "", "search": ""}),
                 "classroom-courses")
             result = (j.get("params") or {}).get("result")
             if j.get("code") != 1000 or not isinstance(result, dict) or not isinstance(result.get("data"), list):
@@ -2777,14 +2777,17 @@ def cmd_classroom_context(a):
         print(f"[提示] {warning['code']}：{warning['message']}")
 
 
+def classroom_selection(z, a):
+    rows = z.classroom_courses(mine=a.mine)
+    return [row for row in rows if row["task_count"] > 0] if a.has_tasks else rows
+
+
 def cmd_classroom(a):
     if a.action == "courses" and getattr(a, "local", False):
         return cmd_local_courses(a)
     z = Zju() if a.action not in ("tracked", "rm") else None
     if a.action == "courses":
-        courses = z.classroom_courses()
-        if a.has_tasks:
-            courses = [c for c in courses if c["task_count"] > 0]
+        courses = classroom_selection(z, a)
         if a.json:
             print(json.dumps(courses, ensure_ascii=False, indent=1))
             return
@@ -2879,9 +2882,11 @@ def run_classroom_downloads(z, a, directory, subs, kinds):
 def cmd_classroom_sync(a):
     ids = sync_ids(a, "classroom")
     z = Zju()
-    rows = z.classroom_courses()
-    by_id = {row["course_id"]: row for row in rows}
-    courses = rows if a.all else [by_id.get(cid, dict(course_id=cid, title=str(cid), type="multi")) for cid in ids]
+    if a.all:
+        courses = classroom_selection(z, a)
+    else:
+        by_id = {row["course_id"]: row for row in z.classroom_courses()}
+        courses = [by_id.get(cid, dict(course_id=cid, title=str(cid), type="multi")) for cid in ids]
     failed = count = 0
     kinds = {"ppt", "transcript"}
     if a.recording:
@@ -2889,8 +2894,10 @@ def cmd_classroom_sync(a):
     if a.recording_audio:
         kinds.add("recording-audio")
     for course in courses:
-        if course["type"] != "multi":
-            log(f"[跳过] {course['title']}：不支持的课程类型 {course['type']}")
+        if course["type"] != "multi" and (a.all or course["type"]):
+            if not a.all:
+                failed += 1
+            log(f"[{'跳过' if a.all else '失败'}] {course['title']}：不支持的课程类型 {course['type'] or '未知'}")
             continue
         subs = None
         try:
@@ -4219,10 +4226,15 @@ def course_path_arguments(parser):
     paths.add_argument("--course-dir", help="直接包含 course.json 的单门课程目录")
 
 
-def sync_arguments(parser):
+def classroom_filters(parser):
+    parser.add_argument("--mine", action="store_true", help="仅选择「我的课程」（默认全部可见课程）")
+    parser.add_argument("--has-tasks", action="store_true", help="仅选择任务数大于 0 的课程")
+
+
+def sync_arguments(parser, *, all_help="显式同步全部可访问个人课程"):
     course_path_arguments(parser)
     parser.add_argument("course", type=positive_int, nargs="*", help="课程 ID；已有 --course-dir 可省略")
-    parser.add_argument("--all", action="store_true", help="显式同步全部可访问个人课程")
+    parser.add_argument("--all", action="store_true", help=all_help)
     parser.add_argument("--dry-run", action="store_true", help="预览，不写课程资料；认证仍可能更新会话")
     parser.add_argument("-j", "--jobs", type=positive_int, default=4)
 
@@ -4309,7 +4321,7 @@ def main():
     y = cp.add_parser("courses", help="课程列表；--local 完全离线发现资料库课程")
     y.add_argument("--local", action="store_true")
     y.add_argument("--library", help="本地资料库，仅与 --local 一起使用")
-    y.add_argument("--has-tasks", action="store_true", help="远端列表只列任务数大于 0 的课程")
+    classroom_filters(y)
     y.add_argument("--json", action="store_true")
     y.set_defaults(fn=cmd_classroom, platform="classroom")
     y = cp.add_parser("subs", help="堂次列表；--local 或 --course-dir 完全离线")
@@ -4341,7 +4353,8 @@ def main():
     y.add_argument("--json", action="store_true")
     y.set_defaults(fn=cmd_classroom_context)
     y = cp.add_parser("sync", help="同步指定课程，或显式 --all；默认 PPT 与 Markdown")
-    sync_arguments(y)
+    sync_arguments(y, all_help="同步全部可见课程，可用 --mine 和 --has-tasks 筛选")
+    classroom_filters(y)
     y.add_argument("--recording", action="store_true")
     y.add_argument("--recording-audio", action="store_true")
     y.add_argument("--force", action="store_true", help="重做已登记资料；不覆盖用户自有文件")
@@ -4375,8 +4388,13 @@ def main():
     a = p.parse_args()
     if a.cmd == "lms" and a.action == "activities" and a.course and a.all:
         p.error("activities 的课程选择不能与 --all 混用")
-    if getattr(a, "local", False) and (getattr(a, "all", False) or getattr(a, "has_tasks", False)):
-        p.error("本地课程发现不能与远端 --all / --has-tasks 混用")
+    if a.cmd == "classroom" and a.action in ("courses", "sync") and (a.mine or a.has_tasks):
+        if a.action == "courses" and a.local:
+            p.error("--local 不能与远端筛选 --mine / --has-tasks 混用")
+        if a.action == "sync" and not a.all:
+            p.error("同步时 --mine / --has-tasks 只能与 --all 一起使用")
+    if getattr(a, "local", False) and getattr(a, "all", False):
+        p.error("本地课程发现不能与远端 --all 混用")
     if getattr(a, "action", None) == "courses" and a.library is not None and not a.local:
         p.error("courses --library 需要 --local")
     if getattr(a, "action", None) == "subs" and a.library is not None and not a.local:
