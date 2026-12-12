@@ -262,6 +262,13 @@ class Zju:
         重试只给幂等请求（GET 或明确 retry=True）；非幂等只在「确定没送出」（连接逾时／proxy 错）时重试，
         免得登录 POST 被重送、触发 CAS 验证码。TLS 错误不重试：跟断线要分得出来。"""
         endpoint = urlsplit(url)
+        def connection_error(message, error):
+            # 媒体 URL 带临时播放授权，requests 异常本身也可能包含完整 URL。
+            if endpoint.hostname in CLASSROOM_MEDIA_HOSTS:
+                target = endpoint._replace(query="", fragment="", netloc=endpoint.hostname).geturl()
+                return ZjuError(f"{message}：{target}（{type(error).__name__}）")
+            return ZjuError(f"{message}：{url}\n{error}")
+
         frame_api = (getattr(self, "classroom_first", False) and method == "GET" and endpoint.scheme == "https"
                      and (endpoint.hostname, endpoint.path) in {
             ("classroom.zju.edu.cn", "/userapi/v1/infosimple"),
@@ -278,12 +285,12 @@ class Zju:
             try:
                 r = self.s.request(method, url, **kw)
             except requests.exceptions.SSLError as e:
-                raise ZjuError(f"TLS 验证失败（网路可能被拦截，或学校凭证有问题）：{url}\n{e}")
+                raise connection_error("TLS 验证失败（网路可能被拦截，或学校凭证有问题）", e) from None
             except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError) as e:
                 last = e
             except (requests.ConnectionError, requests.Timeout) as e:
                 if not idempotent:
-                    raise ZjuError(f"连接中断（请求可能已送出，不自动重送）：{url}\n{e}")
+                    raise connection_error("连接中断（请求可能已送出，不自动重送）", e) from None
                 last = e
             else:
                 if r.status_code in (429, 503) and attempt < 3:  # 被限流：照 Retry-After 退让
@@ -302,7 +309,7 @@ class Zju:
                         raise ZjuError(f"智云接口请求失败 HTTP {r.status_code}（不跟随重定向）")
                 return r
             time.sleep(0.3 * 2 ** attempt)
-        raise ZjuError(f"连接失败：{url}\n{last}")
+        raise connection_error("连接失败", last) from None
 
     def get(self, url, **kw):
         return self.req("GET", url, **kw)
@@ -624,8 +631,11 @@ class Zju:
 
     def infosimple(self) -> dict:
         self.ensure(need_classroom=True)
-        return self.json(self.get("https://classroom.zju.edu.cn/userapi/v1/infosimple",
-                                  headers=self.bearer()), "infosimple")["params"]
+        data = self.json(self.get("https://classroom.zju.edu.cn/userapi/v1/infosimple",
+                                 headers=self.bearer()), "infosimple")
+        if not isinstance(data, dict) or not isinstance(data.get("params"), dict):
+            raise ZjuError("智云用户信息响应缺少有效 params，无法读取登录身份")
+        return data["params"]
 
     def classroom_courses(self, *, mine=False) -> list[dict]:
         """智云「全部课程」，mine 对应网页的「仅展示我的课程」。"""
@@ -763,7 +773,13 @@ class Zju:
         items = (j.get("result") or {}).get("data")
         if not isinstance(items, list):
             raise ZjuError("录播目录格式错误：缺少 result.data 列表")
-        return parse_video_catalogue(items)
+        catalogue = parse_video_catalogue(items)
+        if any(urlsplit(url).hostname in CLASSROOM_MEDIA_HOSTS
+               for urls in catalogue.values() for url in urls):
+            user, timestamp = self.infosimple(), int(time.time())
+            catalogue = {sid: [classroom_playback_url(url, user, timestamp) for url in urls]
+                         for sid, urls in catalogue.items()}
+        return catalogue
 
 
 # ---------------- helpers ----------------
@@ -1971,6 +1987,28 @@ def render_transcript(items: list[dict], fmt: str, title: str) -> str:
         for c in items:
             lines.append(f"[{fmt_ts(c.get('BeginSec', 0), False)}] {c.get('Text', '')}")
     return "\n".join(lines) + "\n"
+
+
+CLASSROOM_MEDIA_HOSTS = {"resource.cmc.zju.edu.cn", "vod.cmc.zju.edu.cn"}
+
+
+def classroom_playback_url(url: str, user: dict, timestamp: int) -> str:
+    """复现官方播放器 OPEN_PLAY_AUTH；身份来自 CLI 自己的 infosimple。"""
+    parts = urlsplit(url)
+    if parts.hostname not in CLASSROOM_MEDIA_HOSTS:
+        return url
+    if parts.scheme != "https" or parts.username or parts.password or parts.port not in (None, 443):
+        raise ZjuError("智云媒体地址格式异常，未附加播放授权")
+    uid, tenant = user.get("id"), user.get("tenant_id")
+    if any(isinstance(value, bool) or not re.fullmatch(r"[1-9]\d*", str(value))
+           for value in (uid, tenant)):
+        raise ZjuError("智云用户身份缺少有效 id / tenant_id，无法生成播放授权")
+    # 官方 he(url, false, user.id, user.tenant_id, user.phone) 的摘要不使用 phone。
+    digest = hashlib.md5(f"{parts.path}{uid}{tenant}{timestamp}".encode(), usedforsecurity=False).hexdigest()
+    # 保留原有签名参数的字节表示；刷新 t，不将临时授权保存到下载清单或索引缓存。
+    query = [item for item in parts.query.split("&") if item and unquote(item.split("=", 1)[0]) != "t"]
+    query.append(f"t={uid}-{timestamp}-{digest}")
+    return parts._replace(query="&".join(query)).geturl()
 
 
 def parse_video_catalogue(items: list[dict]) -> dict[int, list[str]]:
