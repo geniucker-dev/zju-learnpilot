@@ -4108,8 +4108,9 @@ def cached_frame_duration(plans):
     return duration
 
 
-def local_media_identity(source, stat=None):
-    stat = stat or source.stat()
+def local_media_identity(source):
+    # 前后都按路径取文件身份，避免混用 Windows 上可能不同的 fstat 和 stat 结果。
+    stat = source.stat()
     return dict(path_sha256=hashlib.sha256(str(source).encode()).hexdigest(), size=stat.st_size,
                 mtime_ns=stat.st_mtime_ns, ctime_ns=stat.st_ctime_ns, inode=stat.st_ino)
 
@@ -4133,22 +4134,18 @@ def extract_recording_frames(a, source, part, *, client=None):
                 "elapsed_sec": time.monotonic() - started}
 
     def check_local_source():
-        if source_type == "local":
-            after = source.stat()
-            if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino) != (
-                    before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_ino):
-                raise MediaError("本地视频在提取期间发生变化，输出不可复用；请重新运行")
+        if source_type == "local" and local_media_identity(source) != identity:
+            raise MediaError("本地视频在提取期间发生变化，输出不可复用；请重新运行")
 
     try:
         with ExitStack() as stack:
             if isinstance(source, Path):
                 source = source.resolve()
-                before = source.stat()
-                if source.suffix.lower() != ".mp4" or before.st_size == 0:
+                identity = local_media_identity(source)
+                if source.suffix.lower() != ".mp4" or identity["size"] == 0:
                     raise MediaError("本地来源必须是完整非空 MP4，不能是 .part")
                 handle = stack.enter_context(source.open("rb"))
                 source_type = "local"
-                identity = local_media_identity(source, before)
             else:
                 reader = stack.enter_context(MP4RangeReader(
                     source, int(a.max_fetch_mb * 2**20), client=client,
@@ -4488,8 +4485,8 @@ def extract_audio_clip(a, source, part, interval):
     try:
         with ExitStack() as stack:
             if local:
+                identity = local_media_identity(source)
                 handle = stack.enter_context(source.open("rb"))
-                identity = local_media_identity(source, os.fstat(handle.fileno()))
             else:
                 reader = stack.enter_context(MP4RangeReader(
                     source, int(a.max_fetch_mb * 2**20), **index_cache_options(a)))

@@ -456,6 +456,38 @@ zju.main()
                      ('--at','1','--output','a.mp3'), ('--at','2','--start','1')]:
             run('--part','1',*opts,fail=True)
 
+    def test_clip_checks_same_path_identity_before_and_after(self):
+        audio = self.cache.parent / 'track.m4a'
+        zju.make_audio(None, self.video, audio)
+        target = audio.with_suffix('.wav')
+        args = Namespace(course=1, sub=2, at=None, output=str(target), output_dir=None, force=False)
+        # 模拟 Windows 上句柄和路径返回不同文件编号。
+        fstat = os.fstat
+        def handle_stat(fd):
+            stat = fstat(fd)
+            if stat.st_ino != audio.stat().st_ino:
+                return stat
+            return Namespace(st_size=stat.st_size, st_mtime_ns=stat.st_mtime_ns,
+                             st_ctime_ns=stat.st_ctime_ns, st_ino=stat.st_ino + 1)
+
+        with mock.patch.object(os, 'fstat', handle_stat):
+            zju.extract_audio_clip(args, audio, 1, (1, 3))
+        self.assertTrue(zju.extract_audio_clip(args, audio, 1, (1, 3))['cache_hit'])
+        original = target.read_bytes(), zju.sidecar(target).read_bytes()
+        write = zju.write_audio_clip
+
+        def change_source(*params):
+            clip = write(*params)
+            with audio.open('ab') as f:
+                f.write(b'changed')
+            return clip
+
+        args.force = True
+        with mock.patch.object(zju, 'write_audio_clip', change_source):
+            with self.assertRaisesRegex(zju.ZjuError, '本地文件发生变化'):
+                zju.extract_audio_clip(args, audio, 1, (2, 4))
+        self.assertEqual(original, (target.read_bytes(), zju.sidecar(target).read_bytes()))
+
     def test_clip_force_preserves_symlink_target(self):
         root = self.cache.parent
         audio = root / 'track.m4a'
