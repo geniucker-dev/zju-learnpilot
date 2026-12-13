@@ -39,6 +39,17 @@ uv run --script "$CLI" classroom context --course-dir "$COURSE" \
 
 转写中的公式和术语可能误识。用实际页面核对，保留原始转写时间，把纠正明确表述为“根据课件重述”；不能把通用知识补全冒充为老师原话。
 
+## 核对课堂原声
+
+转写听起来有误且当前环境能听音频时，沿用 context 的时间窗口截取原声。多段先确认 `--part`。优先用本地 M4A 或 MP4，确需远端时去掉 `--offline`。
+
+```bash
+uv run --script "$CLI" classroom recording-audio-clip --course-dir "$COURSE" \
+  --sub 456 --at 00:01:23.120 --window 20 --offline --json
+```
+
+也可将 `--at … --window …` 换为 `--start … --end …`。听取 `path` 指向的 WAV 后再引用分段和实际听到的内容。音轨时间与转写可能有偏差，必要时调整范围。文件在临时目录保留至调用方或系统清理。
+
 ## 按需看板书或推导过程
 
 ```bash
@@ -47,7 +58,7 @@ uv run --script "$CLI" classroom recording-frame --course-dir "$COURSE" \
   --sub 456 --at 00:01:23.120 --offline --json
 # 需要远端画面且已有访问权限时，去掉 --offline；默认最多读取 64 MiB
 uv run --script "$CLI" classroom recording-frame --course-dir "$COURSE" \
-  --sub 456 --at 00:01:23.120 --around 4 --interval 2 --json
+  --sub 456 --at 00:01:23.120 --window 4 --interval 2 --json
 ```
 
 查看返回的真实图片路径；以 `actual_time_sec` 记录实际画面时间，不复制请求时间。先少量取帧，用可观察内容判断附近画面是否对应原文，再按需扩大范围。默认独立临时目录在 CLI 退出后保留，读取后只清理自己本次生成且不再需要的文件。批量时间点复用读取和解码，优于逐帧调用。

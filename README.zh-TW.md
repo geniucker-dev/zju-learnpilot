@@ -105,6 +105,7 @@ zju-learnpilot/
 | `classroom ppt/transcript/recording/recording-audio` | 個別取得資料，同時更新課程中繼資料 |
 | `classroom context` | 完全離線的近似上下文定位 |
 | `classroom recording-frame` | 本機優先，遠端 Range 按需取幀 |
+| `classroom recording-audio-clip` | 按時間擷取 WAV 音訊片段 |
 
 智雲的 `classroom courses` 與 `classroom sync --all` 預設涵蓋網頁「全部課程」。兩者都可加 `--mine` 限定「我的課程」，加 `--has-tasks` 限定任務數大於 0，兩項可合用。這些篩選不適用於本機查詢或指定課程同步。
 
@@ -114,7 +115,7 @@ zju-learnpilot/
 
 - `--library DIR`：多門課程目錄的直接父目錄。
 - `--course-dir DIR`：單門課程的實際目錄，直接包含 `course.json`。
-- `--output FILE` / `--output-dir DIR` / `--frame TIME=FILE`：截圖輸出位置。
+- `--output FILE` / `--output-dir DIR` 指定截圖或音訊片段輸出位置。截圖另支援 `--frame TIME=FILE`。
 
 參數放在對應子命令後。`--library` 和 `--course-dir` 互斥；顯式路徑按原樣使用，不追加平台父目錄。身份為 `(platform, course_id)`，目錄名稱只供顯示。
 
@@ -233,7 +234,26 @@ JSON 含 `schema_version`、`course`、`lesson`、`location`、`query`、`transc
 
 `missing`、`invalid`、`unavailable`、`unsafe_path`、`partial`、`no_matches` 等狀態區分缺失、損壞及附近無內容。未記錄時長為 `null`；轉寫與錄播可能有數秒以上偏差，分段與整堂課的映射未知，候選窗口**未校準**，不自動修正或累加分段時長。
 
+## 按需擷取音訊
+
+```bash
+./zju.py classroom recording-audio-clip --course-dir /path/to/course \
+  --sub 2038852 --at 01:23:45.120 --window 20 --offline --json
+./zju.py classroom recording-audio-clip --course 89253 --sub 2038852 \
+  --part 1 --start 01:23:40 --end 01:24:10 --output /path/to/lecture.wav
+```
+
+`--at` 預設前後各 20 秒，視窗超出音軌時裁切。也可用 `--start` 和 `--end` 指定軌內區間（不含終點）。時間可用秒數或 `HH:MM:SS.sss`，相對於所選分段的音軌起點，多段須指定 `--part`。轉寫時間未校準。
+
+優先使用已登記的完整 M4A，其次為本機 MP4。`--offline` 禁止遠端回退。遠端依 AAC 索引讀取，分散儲存的音訊封包需要伺服器支援 HTTP Multi-Range。`-j` 只控制並行數（預設 8），設為 1 仍會發送多範圍請求。伺服器不支援時可使用本機完整媒體。`--max-fetch-mb` 預設 64 MiB，包含索引。
+
+輸出為原取樣率、原聲道數的 16-bit PCM WAV。JSON 的 `actual_start_sec` 和 `actual_end_sec` 依首尾樣本所在幀的 PTS 與幀內位置計算，不含終點。`clip_duration_sec` 是 WAV 的播放時長。來源時間戳有抖動或跳變時，兩端之差可能與播放時長不同。只保留時間落在請求區間內的樣本，依解碼順序連續輸出。遇到時間戳空隙不補靜音，整個區間沒有樣本時回報錯誤。
+
+預設輸出至獨立系統暫存目錄，退出後保留。指定 `--output-dir` 自動命名，或以 `--output` 指定完整路徑。相同來源與區間可重用經 JSON 和雜湊驗證的檔案。明確路徑衝突須用 `--force` 才會覆寫。`--json` 提供路徑、來源、要求及實際區間、片段長度與網路統計。
+
 ## 按需取幀
+
+每個 `--at` 預設取一幀。批次取樣使用 `--window` 指定前後各幾秒，須搭配 `--interval`，保留中心點並合併重複時間。
 
 ```bash
 ./zju.py classroom recording-frame --course-dir /path/to/course --sub 2038852 --at 01:23:45.120 --json
@@ -241,7 +261,7 @@ JSON 含 `schema_version`、`course`、`lesson`、`location`、`query`、`transc
 ./zju.py classroom recording-frame --course 89253 --sub 2038852 --at 01:23:40 --at 01:23:45 --output-dir /path/to/frames
 ./zju.py classroom recording-frame --course 89253 --sub 2038852 \
   --frame "01:23:40=/path/to/before.jpg" --frame "01:23:45=/another/path/after.png"
-./zju.py classroom recording-frame --course 89253 --sub 2038852 --part 1 --at 01:23:45 --around 10 --interval 2 --json
+./zju.py classroom recording-frame --course 89253 --sub 2038852 --part 1 --at 01:23:45 --window 10 --interval 2 --json
 ```
 
 `--offline` 禁止遠端回退。多段需指定 `--part`，`--at` 為所選 MP4 內相對時間，不能當成已校準的轉寫/PPT 時間。
@@ -266,7 +286,7 @@ PyAV wheel 內可包含 FFmpeg 函式庫，無需系統 ffmpeg/ffprobe。以真�
 
 ```bash
 uv run --python 3.12 --with requests --with httpx --with img2pdf --with pillow \
-  --with keyring --with numpy --with 'av>=16,<18' python -m unittest discover -s tests
+  --with keyring --with numpy --with 'av>=17.1,<18' python -m unittest discover -s tests
 ```
 
 測試使用 Python wheel 產生媒體及本機 HTTP，不需系統 FFmpeg 或學校帳號。CI 設定包含 Windows、macOS、Linux，實際結果以運行記錄為準。

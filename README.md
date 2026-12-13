@@ -111,6 +111,7 @@ zju-learnpilot/
 | `classroom ppt/transcript/recording/recording-audio` | 单独获取某类资料，同时更新课程元数据 |
 | `classroom context` | 完全离线的近似上下文定位 |
 | `classroom recording-frame` | 本地优先，远端 Range 按需取帧 |
+| `classroom recording-audio-clip` | 按时间截取 WAV 音频片段 |
 
 智云的 `classroom courses` 和 `classroom sync --all` 默认覆盖网页「全部课程」。两者都可加 `--mine` 限定「我的课程」，加 `--has-tasks` 限定任务数大于 0，两项可组合使用。这些筛选不适用于本地查询或指定课程同步。
 
@@ -120,7 +121,7 @@ zju-learnpilot/
 
 - `--library DIR`：多门课程目录的直接父目录。
 - `--course-dir DIR`：单门课程的实际目录，`course.json` 直接在其中。
-- `--output FILE` / `--output-dir DIR` / `--frame TIME=FILE`：截图输出。
+- `--output FILE` / `--output-dir DIR` 指定截图或音频片段输出位置。截图还支持 `--frame TIME=FILE`。
 
 路径参数放在对应子命令后。`--library` 与 `--course-dir` 互斥；显式路径按原样使用，不追加平台父目录。课程以 `(platform, course_id)` 识别，不按显示名称判断身份。
 
@@ -239,7 +240,26 @@ PPT JSON 保存每个原始事件的 `created_sec`、从 0 开始的事件编号
 
 `missing`、`invalid`、`unavailable`、`unsafe_path`、`partial`、`no_matches` 等状态区分缺失、损坏与附近无内容。未记录的媒体时长为 `null`。转写与录播可能存在数秒或更大的偏差，多分段与整堂课的映射未知；候选时间窗口**未校准**，不会自动修正或累加分段时长。
 
+## 按需截取音频
+
+```bash
+./zju.py classroom recording-audio-clip --course-dir /path/to/course \
+  --sub 2038852 --at 01:23:45.120 --window 20 --offline --json
+./zju.py classroom recording-audio-clip --course 89253 --sub 2038852 \
+  --part 1 --start 01:23:40 --end 01:24:10 --output /path/to/lecture.wav
+```
+
+`--at` 默认前后各 20 秒，窗口超出音轨时裁剪。也可用 `--start` 和 `--end` 指定轨内区间（不含终点）。时间可用秒数或 `HH:MM:SS.sss`，相对于所选分段的音轨起点，多段须指定 `--part`。转写时间未校准。
+
+优先使用已登记的完整 M4A，其次是本地 MP4。`--offline` 禁止远端回退。远端按 AAC 索引读取，分散存储的音频包需要服务器支持 HTTP Multi-Range。`-j` 只控制并发数（默认 8），设为 1 仍会发送多范围请求。服务器不支持时可使用本地完整媒体。`--max-fetch-mb` 默认 64 MiB，包含索引。
+
+输出为原采样率、原声道数的 16-bit PCM WAV。JSON 的 `actual_start_sec` 和 `actual_end_sec` 按首尾样本所在帧的 PTS 和帧内位置计算，终点不含在内。`clip_duration_sec` 是 WAV 的播放时长。源时间戳有抖动或跳变时，两端之差可能与播放时长不同。只保留时间落在请求区间内的样本，按解码顺序连续输出。遇到时间戳空隙不补静音，整个区间没有样本时报错。
+
+默认输出到独立系统临时目录，退出后保留。指定 `--output-dir` 自动命名，或用 `--output` 指定完整路径。相同来源和区间可复用经 JSON 和哈希验证的文件。显式路径冲突须用 `--force` 才会覆盖。`--json` 提供路径、来源、请求及实际区间、片段时长和网络统计。
+
 ## 按需录播取帧
+
+每个 `--at` 默认取一帧。批量采样使用 `--window` 指定前后各几秒，须搭配 `--interval`，保留中心点并合并重复时间。
 
 ```bash
 ./zju.py classroom recording-frame --course-dir /path/to/course \
@@ -251,7 +271,7 @@ PPT JSON 保存每个原始事件的 `created_sec`、从 0 开始的事件编号
 ./zju.py classroom recording-frame --course 89253 --sub 2038852 \
   --frame "01:23:40=/path/to/before.jpg" --frame "01:23:45=/another/path/after.png"
 ./zju.py classroom recording-frame --course 89253 --sub 2038852 \
-  --part 1 --at 01:23:45 --around 10 --interval 2 --json
+  --part 1 --at 01:23:45 --window 10 --interval 2 --json
 ```
 
 本地来源使用课程完成记录；`--offline` 禁止远端回退，没有完整本地录播时明确失败。多段未指定 `--part` 会报错；`--at` 是所选 MP4 分段内相对时间，不能认定已经与转写或 PPT 校准。
@@ -277,7 +297,7 @@ PyAV wheel 可内含 FFmpeg 编解码库，无需系统 ffmpeg/ffprobe。按实�
 
 ```bash
 uv run --python 3.12 --with requests --with httpx --with img2pdf --with pillow \
-  --with keyring --with numpy --with 'av>=16,<18' python -m unittest discover -s tests
+  --with keyring --with numpy --with 'av>=17.1,<18' python -m unittest discover -s tests
 ```
 
 离线测试使用 Python wheel 生成媒体和本地 HTTP 服务；无需系统 FFmpeg 或学校账号。CI 配置包含 Windows、macOS、Linux，实际结果以相应运行记录为准。

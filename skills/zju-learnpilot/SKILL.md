@@ -1,6 +1,6 @@
 ---
 name: zju-learnpilot
-description: 利用浙江大学学在浙大、智云课堂和已同步课程资料辅助学习，按知识点或课堂时间查找转写、PPT 与录播画面，并处理用户要求的课程查询和资料同步。
+description: 利用浙江大学学在浙大、智云课堂和已同步课程资料辅助学习，按知识点或课堂时间查找转写、PPT、课堂原声与录播画面，并处理用户要求的课程查询和资料同步。
 license: MIT. See LICENSE.
 metadata:
   runtime: uv; macOS, Windows, Linux; no system FFmpeg
@@ -25,8 +25,8 @@ uv 必须可用；缺少时给出 [uv 安装说明](https://docs.astral.sh/uv/ge
 ## 按任务使用
 
 - **知识点学习**：先读 [学习与证据定位](references/learning.md)。搜索元数据引用的转写，使用关键词、同义词和上下文找到相关堂次与时间，再用 `classroom context --json` 整理证据。阅读相关 PPT 页面；文字不足以解释公式或板书时，少量按需取帧并查看实际图片。围绕用户的问题解释，可用小例子或自测题帮助理解。
-- **指定课堂时间**：用 `classroom context --course-dir … --sub … --at … --json` 返回原始转写、PPT 候选和媒体分段。按证据需要扩大窗口或查看画面；不要为一个时间点同步整门课。
-- **课程查询、下载、作业与附件操作**：按需读 [课程操作](references/operations.md)，使用已有 `lms` / `classroom` 命令及其 `--help`。本地发现、指定 `--course-dir` 的 `subs` 和 `context` 是离线读取；远端列表、同步、取帧回退需要认证。登录失败时明确说明需要用户处理登录，不索取密码、输出凭据或重置账号。
+- **指定课堂时间**：用 `classroom context --course-dir … --sub … --at … --json` 返回原始转写、PPT 候选和媒体分段。按需用 `recording-audio-clip` 核对原声或用 `recording-frame` 查看画面；不要为一个时间点同步整门课。
+- **课程查询、下载、作业与附件操作**：按需读 [课程操作](references/operations.md)，使用已有 `lms` / `classroom` 命令及其 `--help`。本地发现、指定 `--course-dir` 的 `subs` 和 `context` 是离线读取；远端列表、同步和远端媒体读取需要认证。登录失败时明确说明需要用户处理登录，不索取密码、输出凭据或重置账号。
 
 ## 证据与权限
 
