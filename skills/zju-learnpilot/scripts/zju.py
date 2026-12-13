@@ -5,7 +5,7 @@ exec uv run --quiet --script "$0" "$@"
 ":"""
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["requests", "httpx", "img2pdf", "pillow", "keyring", "numpy", "av>=16,<18"]
+# dependencies = ["requests", "httpx", "img2pdf", "pillow", "keyring", "numpy", "av>=17.1,<18"]
 # ///
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 8eoyw
@@ -1398,6 +1398,21 @@ def mp4_ints(data, kind="I"):
     return result
 
 
+def range_groups(ranges):
+    # 每批最多 360 个音频分片；较长偏移自动缩小批次，避免 Range 头超过 8KiB。
+    first = count = 0
+    header_size = 6
+    for i, (start, end) in enumerate(ranges):
+        size = len(f"{start}-{end},")
+        if count and (count == 360 or header_size + size > 8000):
+            yield first, i
+            first, count, header_size = i, 0, 6
+        count += 1
+        header_size += size
+    if count:
+        yield first, i + 1
+
+
 class AudioIndex:
     """紧凑数组保存音频偏移；保留第一条音轨，重建时移除视频索引。"""
 
@@ -1450,18 +1465,7 @@ class AudioIndex:
             raise ZjuError("MP4 音频样本未完整覆盖")
 
     def groups(self):
-        # 每批最多 360 个音频分片；较长偏移自动缩小批次，避免 Range 头超过 8KiB。
-        first = count = 0
-        header_size = 6
-        for i, (start, length) in enumerate(zip(self.starts, self.lengths)):
-            size = len(f"{start}-{start + length - 1},")
-            if count and (count == 360 or header_size + size > 8000):
-                yield first, i
-                first, count, header_size = i, 0, 6
-            count += 1
-            header_size += size
-        if count:
-            yield first, len(self.starts)
+        return range_groups((a, a + n - 1) for a, n in zip(self.starts, self.lengths))
 
     def assemble(self, raw: Path, dest: Path):
         start = len(self.ftyp) + len(self.moov) + 8 + 16
@@ -1589,6 +1593,9 @@ class AudioRanges:
         self.total = None
         self.validator = None
         self.received = 0
+        self.requests = 0
+        self.max_bytes = None
+        self.reserved = 0
         self.index_cache = None
 
     async def get(self, ranges):
@@ -1602,6 +1609,7 @@ class AudioRanges:
             headers["If-Range"] = self.validator[1]
         for attempt in range(3):
             try:
+                self.requests += 1
                 async with self.client.stream("GET", self.url, headers=headers, follow_redirects=False) as r:
                     if r.status_code != 206:
                         raise ZjuError(f"音频范围请求失败 HTTP {r.status_code}（不下载整个视频）")
@@ -1613,50 +1621,72 @@ class AudioRanges:
                             raise ZjuError("录播范围探测失败")
                         self.total = int(match[1])
                     self.validator = mp4_validator(r.headers, self.validator)
-                    maximum = sum(b - a + 1 for a, b in ranges) + len(ranges) * 1024 + 8192
-                    body = bytearray()
-                    async for block in r.aiter_bytes():
-                        self.received += len(block)
-                        if len(body) + len(block) > maximum:
-                            raise ZjuError("音频响应超过请求范围")
-                        body.extend(block)
-                    expected = dict(ranges)
-                    mime = r.headers.get("Content-Type", "")
-                    if len(ranges) == 1 and not mime.lower().startswith("multipart/byteranges"):
-                        a, b = ranges[0]
-                        if r.headers.get("Content-Range") != f"bytes {a}-{b}/{self.total}" or len(body) != b - a + 1:
-                            raise ZjuError("音频响应范围或长度错误")
-                        return bytes(body)
-                    match = re.search(r'boundary="?([^";\s]+)', mime, re.I)
-                    if not mime.lower().startswith("multipart/byteranges") or not match:
-                        raise ZjuError("服务器不支持音频多范围请求")
-                    boundary = match[1].encode()
-                    data = bytes(body)
-                    if data.startswith(b"\r\n"):
-                        data = data[2:]
-                    parts = data.split(b"\r\n--" + boundary)
-                    if not parts[0].startswith(b"--" + boundary + b"\r\n") or parts[-1].strip() != b"--":
-                        raise ZjuError("音频多范围响应边界错误")
-                    parts[0] = parts[0][len(boundary) + 4:]
-                    parsed = {}
-                    for part in parts[:-1]:
-                        if part.startswith(b"\r\n"):
-                            part = part[2:]
-                        head, separator, payload = part.partition(b"\r\n\r\n")
-                        match = re.search(br"Content-Range: bytes (\d+)-(\d+)/(\d+)\r?$", head, re.I | re.M)
-                        if not separator or not match:
-                            raise ZjuError("音频多范围响应头错误")
-                        a, b, total = map(int, match.groups())
-                        if a in parsed or expected.get(a) != b or total != self.total or len(payload) != b - a + 1:
-                            raise ZjuError("音频多范围响应不完整或越界")
-                        parsed[a] = payload
-                    if parsed.keys() != expected.keys():
-                        raise ZjuError("音频多范围响应缺少分片")
-                    return b"".join(parsed[a] for a, _ in ranges)
+                    body = await self._read_body(r, ranges)
+                    return self._parse_ranges(r.headers, ranges, body)
             except httpx.HTTPError as e:
                 if attempt == 2:
                     raise ZjuError(f"音频网络请求失败（{type(e).__name__}）") from e
                 await asyncio.sleep(0.5 * 2**attempt)
+
+    async def _read_body(self, r, ranges):
+        maximum = sum(b - a + 1 for a, b in ranges) + len(ranges) * 1024 + 8192
+        body = bytearray()
+        # 并发请求先预留响应体预算，失败时只释放尚未读取的部分。
+        reserved = 0
+        if self.max_bytes is not None:
+            reserved = int(r.headers.get("Content-Length", maximum))
+            if reserved < 0 or self.received + self.reserved + reserved > self.max_bytes:
+                raise ZjuError("音频片段超过 --max-fetch-mb 读取上限")
+            self.reserved += reserved
+        try:
+            async for block in r.aiter_bytes():
+                self.received += len(block)
+                if self.max_bytes is not None:
+                    if len(block) > reserved:
+                        raise ZjuError("音频响应超过声明的长度")
+                    reserved -= len(block)
+                    self.reserved -= len(block)
+                if len(body) + len(block) > maximum:
+                    raise ZjuError("音频响应超过请求范围")
+                body.extend(block)
+        finally:
+            self.reserved -= reserved
+        return body
+
+    def _parse_ranges(self, headers, ranges, body):
+        expected = dict(ranges)
+        mime = headers.get("Content-Type", "")
+        if len(ranges) == 1 and not mime.lower().startswith("multipart/byteranges"):
+            a, b = ranges[0]
+            if headers.get("Content-Range") != f"bytes {a}-{b}/{self.total}" or len(body) != b - a + 1:
+                raise ZjuError("音频响应范围或长度错误")
+            return bytes(body)
+        match = re.search(r'boundary="?([^";\s]+)', mime, re.I)
+        if not mime.lower().startswith("multipart/byteranges") or not match:
+            raise ZjuError("服务器不支持音频多范围请求")
+        boundary = match[1].encode()
+        data = bytes(body)
+        if data.startswith(b"\r\n"):
+            data = data[2:]
+        parts = data.split(b"\r\n--" + boundary)
+        if not parts[0].startswith(b"--" + boundary + b"\r\n") or parts[-1].strip() != b"--":
+            raise ZjuError("音频多范围响应边界错误")
+        parts[0] = parts[0][len(boundary) + 4:]
+        parsed = {}
+        for part in parts[:-1]:
+            if part.startswith(b"\r\n"):
+                part = part[2:]
+            head, separator, payload = part.partition(b"\r\n\r\n")
+            match = re.search(br"Content-Range: bytes (\d+)-(\d+)/(\d+)\r?$", head, re.I | re.M)
+            if not separator or not match:
+                raise ZjuError("音频多范围响应头错误")
+            a, b, total = map(int, match.groups())
+            if a in parsed or expected.get(a) != b or total != self.total or len(payload) != b - a + 1:
+                raise ZjuError("音频多范围响应不完整或越界")
+            parsed[a] = payload
+        if parsed.keys() != expected.keys():
+            raise ZjuError("音频多范围响应缺少分片")
+        return b"".join(parsed[a] for a, _ in ranges)
 
 
 async def download_audio_ranges(url: str, raw: Path, jobs: int, limit: int | None, *,
@@ -2619,8 +2649,8 @@ def context_transcript(directory, refs, start, end, warnings):
                 continue
             try:
                 begin, sep, finish = match[1].partition("→")
-                begin = parse_frame_time(begin.strip())
-                finish = parse_frame_time(finish.strip()) if sep else None
+                begin = parse_media_time(begin.strip())
+                finish = parse_media_time(finish.strip()) if sep else None
             except argparse.ArgumentTypeError:
                 issue("invalid_transcript_time", number)
                 # 分隔符不能导致后续正文粘到上一条有效转写。
@@ -2699,7 +2729,7 @@ def context_ppt(directory, event_refs, pdf_refs, cid, sid, start, end, warnings)
                 try:
                     if isinstance(sec, bool) or sec is None:
                         raise ValueError("时间未知")
-                    sec = parse_frame_time(str(sec))
+                    sec = parse_media_time(str(sec))
                 except (ValueError, argparse.ArgumentTypeError):
                     sec = None
                     event["flags"].append("unknown_event_time")
@@ -3286,18 +3316,19 @@ def recording_subs(z: Zju, a, root: Path, subs: list[dict], pool: ThreadPoolExec
     return failed
 
 
-# 按需录播帧：参数及 IO 保持纯 Python，PyAV 仅在 extract_recording_frames() 中延迟导入。
-class FrameError(RuntimeError):
+# 按需取帧与音频裁剪共享时间解析和媒体读取逻辑，解码时延迟导入 PyAV。
+class MediaError(RuntimeError):
     pass
 
 
-def parse_frame_time(value: str) -> float:
+def parse_media_time(value: str) -> float:
     """时间严格按秒或 H+:MM:SS[.sss] 解析，不拆分路径。"""
     if re.fullmatch(r"\d+:\d{2}:\d{2}(?:\.\d+)?", value):
         h, m, s = value.split(":")
         if int(m) >= 60 or float(s) >= 60:
             raise argparse.ArgumentTypeError(f"非法时间：{value}")
-        result = int(h) * 3600 + int(m) * 60 + float(s)
+        # 合计后只舍入一次，避免与直接传秒数相比多裁一个音频样本。
+        result = float(int(h) * 3600 + int(m) * 60 + Decimal(s))
     else:
         try:
             result = float(value)
@@ -3312,7 +3343,7 @@ def frame_arg(value: str) -> tuple[float, str]:
     stamp, sep, path = value.partition("=")
     if not sep or not path:
         raise argparse.ArgumentTypeError('--frame 使用 "时间=完整图片路径"')
-    return parse_frame_time(stamp), path
+    return parse_media_time(stamp), path
 
 
 def add_recording_frame_arguments(sp, fn):
@@ -3324,13 +3355,13 @@ def add_recording_frame_arguments(sp, fn):
     course_path_arguments(p)
     p.add_argument("--offline", action="store_true", help="仅用本地完整录播，不认证、不访问远端")
     g = p.add_mutually_exclusive_group(required=True)
-    g.add_argument("--at", type=parse_frame_time, action="append", help="目标时间 HH:MM:SS.sss 或秒数，可重复")
+    g.add_argument("--at", type=parse_media_time, action="append", help="目标时间 HH:MM:SS.sss 或秒数，可重复")
     g.add_argument("--frame", type=frame_arg, action="append", metavar="TIME=PATH", help="每帧时间与完整路径，可重复；不能与 --output / --output-dir 混用")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--output", help="单帧完整图片路径（含文件名）")
     g.add_argument("--output-dir", help="图片输出目录；省略时创建系统临时目录")
-    p.add_argument("--around", type=float, help="每个 --at 前后窗口秒数；超出分段的部分裁剪")
-    p.add_argument("--interval", type=float, help="窗口截图间隔秒数，须搭配 --around")
+    p.add_argument("--window", type=parse_media_time, help="每个 --at 前后窗口秒数；超出分段的部分裁剪")
+    p.add_argument("--interval", type=float, help="窗口截图间隔秒数，须搭配 --window")
     p.add_argument("--quality", type=int, default=95, help="JPEG 质量 1–100（默认 95）")
     p.add_argument("--format", choices=("jpg", "png"), default="jpg", help="自动命名的图片格式；完整路径按扩展名选择")
     p.add_argument("--max-fetch-mb", type=float, default=64, help="远端实际响应体读取上限 MiB（默认 64，必须 > 0）")
@@ -3343,35 +3374,35 @@ def add_recording_frame_arguments(sp, fn):
 
 def validate_frame_args(a):
     if a.course < 1 or a.sub < 1 or (a.part is not None and a.part < 1):
-        raise FrameError("--course、--sub、--part 必须 >= 1")
+        raise MediaError("--course、--sub、--part 必须 >= 1")
     if not 1 <= a.quality <= 100:
-        raise FrameError("--quality 必须在 1–100 之间")
+        raise MediaError("--quality 必须在 1–100 之间")
     if not math.isfinite(a.max_fetch_mb) or a.max_fetch_mb <= 0:
-        raise FrameError("--max-fetch-mb 必须是有限正数")
+        raise MediaError("--max-fetch-mb 必须是有限正数")
     if isinstance(a.max_frames, bool) or not isinstance(a.max_frames, int) or a.max_frames < 1:
-        raise FrameError("--max-frames 必须是正整数")
+        raise MediaError("--max-frames 必须是正整数")
     try:
         index_cache_options(a)
     except ZjuError as error:
-        raise FrameError(str(error)) from None
+        raise MediaError(str(error)) from None
     if a.output == "" or a.output_dir == "":
-        raise FrameError("输出路径不能为空")
-    if a.frame and (a.output or a.output_dir or a.around is not None or a.interval is not None):
-        raise FrameError("--frame 不能与 --output、--output-dir、--around、--interval 混用")
-    if a.output and (len(a.at or []) != 1 or a.around is not None):
-        raise FrameError("--output 仅用于一个 --at，且不能搭配 --around")
-    if (a.around is None) != (a.interval is None):
-        raise FrameError("--around 与 --interval 必须一起使用")
-    if a.around is not None:
-        if not math.isfinite(a.around) or a.around < 0 or not math.isfinite(a.interval) or a.interval <= 0:
-            raise FrameError("--around 必须是有限非负数，--interval 必须是有限正数")
+        raise MediaError("输出路径不能为空")
+    if a.frame and (a.output or a.output_dir or a.window is not None or a.interval is not None):
+        raise MediaError("--frame 不能与 --output、--output-dir、--window、--interval 混用")
+    if a.output and (len(a.at or []) != 1 or a.window is not None):
+        raise MediaError("--output 仅用于一个 --at，且不能搭配 --window")
+    if (a.window is None) != (a.interval is None):
+        raise MediaError("--window 与 --interval 必须一起使用")
+    if a.window is not None:
+        if not math.isfinite(a.window) or a.window < 0 or not math.isfinite(a.interval) or a.interval <= 0:
+            raise MediaError("--window 必须是有限非负数，--interval 必须是有限正数")
     recording_frame_times(a)  # 在任何认证、媒体请求或输出文件创建前限制请求规模。
     # 提前发现同一次调用的路径冲突，包括 Windows 上的大小写别名。
     paths = {}
     for sec, path in a.frame or []:
         key = os.path.normcase(str(Path(path).expanduser().resolve()))
         if key in paths:
-            raise FrameError("同一次请求不能重复指定同一个完整输出路径")
+            raise MediaError("同一次请求不能重复指定同一个完整输出路径")
         paths[key] = sec
     for path in [p for _, p in a.frame or []] + ([a.output] if a.output else []):
         image_format(Path(path))
@@ -3385,13 +3416,13 @@ def recording_frame_times(a):
     """
     def check(count):
         if count > a.max_frames:
-            raise FrameError(f"请求截图数量超过 --max-frames {a.max_frames}；请缩小请求或显式提高上限")
-    if a.around is None:
+            raise MediaError(f"请求截图数量超过 --max-frames {a.max_frames}；请缩小请求或显式提高上限")
+    if a.window is None:
         check(len(a.frame or a.at))
         return a.frame if a.frame else [(t, a.output) for t in a.at]
     points = set()
     scale = 10**9
-    radius = Fraction(str(a.around)) * scale
+    radius = Fraction(str(a.window)) * scale
     step = Fraction(str(a.interval)) * scale
     for center in a.at:
         points.add(center)
@@ -3407,7 +3438,7 @@ def recording_frame_times(a):
             # 同一舍入纳秒内可能有海量采样点；直接跳到下一个时间格。
             following = math.nextafter(point, math.inf)
             if not math.isfinite(following):
-                raise FrameError("窗口时间超出可表示范围")
+                raise MediaError("窗口时间超出可表示范围")
             threshold = max(Fraction(2 * tick + 1, 2),
                             Fraction.from_float(following) * scale - Fraction(1, 2))
             index = max(index + 1, math.ceil((threshold - start) / step))
@@ -3437,10 +3468,10 @@ class MP4IndexCache:
         try:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
-                with frame_output_lock(self.root / "index-cache"):
+                with media_output_lock(self.root / "index-cache"):
                     (self.root / ".pending").unlink(missing_ok=True)
                     self._prune(0)
-            except (OSError, FrameError):
+            except (OSError, MediaError):
                 pass
             if self.path.is_symlink():
                 return
@@ -3525,9 +3556,9 @@ class MP4IndexCache:
         except (OSError, ValueError):
             self.entry = None
             try:
-                with frame_output_lock(self.root / "index-cache"):
+                with media_output_lock(self.root / "index-cache"):
                     self.path.unlink(missing_ok=True)
-            except (OSError, FrameError):
+            except (OSError, MediaError):
                 pass
             return None
 
@@ -3547,8 +3578,8 @@ class MP4IndexCache:
                     return
                 lock = ExitStack()
                 try:
-                    lock.enter_context(frame_output_lock(self.root / "index-cache"))
-                except (OSError, FrameError):
+                    lock.enter_context(media_output_lock(self.root / "index-cache"))
+                except (OSError, MediaError):
                     lock.close()
                     return  # 另一个写者在填充；不阻塞截图，也不重复创建暂存数据。
                 self.lock = lock
@@ -3616,7 +3647,7 @@ class MP4IndexCache:
                 self.lock = None
 
 
-class FrameRangeReader(io.RawIOBase):
+class MP4RangeReader(io.RawIOBase):
     """PyAV 自定义 IO：1MiB 块，已确认的 moov 索引最多合并 4 块，缓存 8MiB。
 
     独立无凭据客户端，直连，不继承学校 Cookie、认证或环境代理。
@@ -3631,7 +3662,7 @@ class FrameRangeReader(io.RawIOBase):
         try:
             mp4_resource(url)
         except ZjuError as error:
-            raise FrameError(str(error)) from None
+            raise MediaError(str(error)) from None
         self.url = url
         self.client = client or httpx.Client(timeout=httpx.Timeout(30, connect=15), trust_env=False,
                                              follow_redirects=False, headers={"Accept-Encoding": "identity"})
@@ -3677,7 +3708,7 @@ class FrameRangeReader(io.RawIOBase):
 
     def _fetch(self, start, end):
         if self.bytes_received + end - start + 1 > self.max_bytes:
-            raise FrameError(f"达到远端读取上限 {self.max_bytes / 2**20:g} MiB；可调整 --max-fetch-mb")
+            raise MediaError(f"达到远端读取上限 {self.max_bytes / 2**20:g} MiB；可调整 --max-fetch-mb")
         headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
         if self.validator:
             headers["If-Range"] = self.validator[1]
@@ -3685,42 +3716,42 @@ class FrameRangeReader(io.RawIOBase):
             try:
                 # 失败的响应也消耗预算；每次重试前重新检查。
                 if self.bytes_received + end - start + 1 > self.max_bytes:
-                    raise FrameError("重试会超过 --max-fetch-mb 读取上限")
+                    raise MediaError("重试会超过 --max-fetch-mb 读取上限")
                 self.requests += 1
                 with self.client.stream("GET", self.url, headers=headers, follow_redirects=False) as r:
                     if r.status_code != 206:
                         if r.status_code == 200:
-                            raise FrameError("服务器返回 HTTP 200，拒绝下载整个视频（不支持 Range 或视频已变化）")
+                            raise MediaError("服务器返回 HTTP 200，拒绝下载整个视频（不支持 Range 或视频已变化）")
                         if r.status_code in (401, 403):
-                            raise FrameError(f"录播访问被拒绝 HTTP {r.status_code}，请重新登录或刷新录播地址")
-                        raise FrameError(f"录播 Range 请求失败 HTTP {r.status_code}（不跟随重定向）")
+                            raise MediaError(f"录播访问被拒绝 HTTP {r.status_code}，请重新登录或刷新录播地址")
+                        raise MediaError(f"录播 Range 请求失败 HTTP {r.status_code}（不跟随重定向）")
                     match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
                     if not match:
-                        raise FrameError("无效的 Content-Range")
+                        raise MediaError("无效的 Content-Range")
                     lo, hi, total = map(int, match.groups())
                     expected_end = min(end, total - 1)
                     if lo != start or hi != expected_end or hi < lo or (self.total is not None and total != self.total):
-                        raise FrameError("Content-Range 与请求不符，或远端视频大小已变化")
+                        raise MediaError("Content-Range 与请求不符，或远端视频大小已变化")
                     try:
                         validator = mp4_validator(r.headers, self.validator)
                     except ZjuError as error:
-                        raise FrameError(str(error)) from None
+                        raise MediaError(str(error)) from None
                     if r.headers.get("Content-Encoding", "identity").lower() != "identity":
-                        raise FrameError("Range 响应使用了不支持的内容编码")
+                        raise MediaError("Range 响应使用了不支持的内容编码")
                     length = hi - lo + 1
                     # 固定消息长度让 HTTP 传输层也约束响应体，拒绝无界 chunked
                     # 回应，不能仅相信 Content-Range 后任由服务器流式发送。
                     if r.headers.get("Content-Length") != str(length):
-                        raise FrameError("Range 响应缺少 Content-Length 或长度不符，无法保证读取上限")
+                        raise MediaError("Range 响应缺少 Content-Length 或长度不符，无法保证读取上限")
                     data = bytearray()
                     # 已拒绝压缩编码，iter_bytes 与线上的响应体字节一致；同时
                     # 支持预先构造的测试响应，不强制二次消费已加载的 raw stream。
                     for chunk in r.iter_bytes():
                         self.bytes_received += len(chunk)
                         if self.bytes_received > self.max_bytes:
-                            raise FrameError("实际网络读取超过 --max-fetch-mb 上限")
+                            raise MediaError("实际网络读取超过 --max-fetch-mb 上限")
                         if len(data) + len(chunk) > length:
-                            raise FrameError("Range 响应长度超过请求范围")
+                            raise MediaError("Range 响应长度超过请求范围")
                         data.extend(chunk)
                     if len(data) != length:
                         raise httpx.ReadError("incomplete range")
@@ -3728,7 +3759,7 @@ class FrameRangeReader(io.RawIOBase):
                     return bytes(data)
             except (httpx.TransportError, httpx.TimeoutException):
                 if attempt == 2:
-                    raise FrameError("录播 Range 响应不完整、连接中断或超时（已尝试 3 次）") from None
+                    raise MediaError("录播 Range 响应不完整、连接中断或超时（已尝试 3 次）") from None
         raise AssertionError("unreachable")
 
     def read(self, size=-1):
@@ -3738,10 +3769,10 @@ class FrameRangeReader(io.RawIOBase):
             return b""
         # PyAV 按固定缓冲块调用；拒绝调用方请求整段流以避免意外全文件读入。
         if size < 0:
-            raise FrameError("远端 IO 不允许无界 read()")
+            raise MediaError("远端 IO 不允许无界 read()")
         size = min(size, max(0, self.total - self.position))
         if size > self.cache_size:
-            raise FrameError("远端单次读取过大")
+            raise MediaError("远端单次读取过大")
         result = bytearray()
         try:
             while len(result) < size:
@@ -3755,7 +3786,7 @@ class FrameRangeReader(io.RawIOBase):
                 result.extend(data[offset:offset + take])
                 self.position += take
             return bytes(result)
-        except (FrameError, KeyboardInterrupt) as e:
+        except (MediaError, KeyboardInterrupt) as e:
             self.last_error = e
             # libavformat 可能忽略回调异常并重复读取；EOF 后在 Python 边界重抛，
             # 防止其继续请求、重复打印底层 traceback 或用不完整结果成功返回。
@@ -3831,19 +3862,19 @@ class FrameRangeReader(io.RawIOBase):
 
 def select_recording_part(urls, part):
     if not urls:
-        raise FrameError("该堂次暂无回放")
+        raise MediaError("该堂次暂无回放")
     if part is None and len(urls) != 1:
-        raise FrameError(f"该堂次有 {len(urls)} 个录播分段，请指定 --part 1…{len(urls)}")
+        raise MediaError(f"该堂次有 {len(urls)} 个录播分段，请指定 --part 1…{len(urls)}")
     part = part or 1
     if not 1 <= part <= len(urls):
-        raise FrameError(f"--part 超出范围（共 {len(urls)} 段）")
+        raise MediaError(f"--part 超出范围（共 {len(urls)} 段）")
     return part, urls[part - 1]
 
 
 def image_format(path):
     suffix = path.suffix.lower()
     if suffix not in (".jpg", ".jpeg", ".png"):
-        raise FrameError("图片完整路径必须以 .jpg、.jpeg 或 .png 结尾")
+        raise MediaError("图片完整路径必须以 .jpg、.jpeg 或 .png 结尾")
     return "PNG" if suffix == ".png" else "JPEG"
 
 
@@ -3884,8 +3915,8 @@ def cached(path, key):
 
 
 @contextmanager
-def frame_output_lock(path):
-    """所有图片/sidecar 发布者使用同一系统锁；保留锁 inode 避免并发竞态。"""
+def media_output_lock(path):
+    """所有媒体输出与 sidecar 发布者使用同一系统锁；保留锁 inode 避免并发竞态。"""
     fd = os.open(path.with_name(f".{path.name}.frame.lock"), os.O_RDWR | os.O_CREAT, 0o600)
     with os.fdopen(fd, "r+b") as lock:
         try:
@@ -3900,7 +3931,7 @@ def frame_output_lock(path):
                 import fcntl
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise FrameError(f"另一进程正在写入图片：{path}") from None
+            raise MediaError(f"另一进程正在写入文件：{path}") from None
         try:
             yield
         finally:
@@ -3910,7 +3941,7 @@ def frame_output_lock(path):
 
 
 def write_frame_image(frame, path, quality):
-    """仅编码到私有暂存目录；图片及 sidecar 的发布统一由 publish_frame_pair 处理。"""
+    """仅编码到私有暂存目录；图片及 sidecar 的发布统一由 publish_media_pair 处理。"""
     with path.open("xb") as f:
         opts = {"quality": quality, "subsampling": 0} if image_format(path) == "JPEG" else {}
         frame.to_image().save(f, format=image_format(path), **opts)
@@ -3930,7 +3961,7 @@ def atomic_json(path, data):
         Path(name).unlink(missing_ok=True)
 
 
-def publish_frame_pair(staged, path, record, overwrite):
+def publish_media_pair(staged, path, record, overwrite):
     """先完成两份文件，再在锁内发布；异常时仅回滚本进程已替换的文件。
 
     同一文件系统中保留旧文件备份，避免 --force 写入 sidecar 失败时丢失旧缓存。
@@ -3939,9 +3970,9 @@ def publish_frame_pair(staged, path, record, overwrite):
     meta = sidecar(path)
     staged_meta = sidecar(staged)
     atomic_json(staged_meta, record)  # JSON 编码/写入失败时尚未触及用户文件。
-    with frame_output_lock(path):
+    with media_output_lock(path):
         if not overwrite and (path.exists() or meta.exists()):
-            raise FrameError(f"图片或元数据已存在，未覆盖：{path}（使用 --force）")
+            raise MediaError(f"文件或元数据已存在，未覆盖：{path}（使用 --force）")
         backups = {}
         for dest in (path, meta):
             if dest.exists():
@@ -3967,14 +3998,14 @@ class FrameDecoder:
     def __init__(self, container):
         self.container = container
         if not container.streams.video:
-            raise FrameError("MP4 不包含视频流")
+            raise MediaError("MP4 不包含视频流")
         self.stream = container.streams.video[0]
         self.stream.thread_type = "AUTO"
         self.stream.codec_context.thread_count = 2
         self.timebase = self.stream.time_base
         self.origin = (self.stream.start_time or 0) * self.timebase
         if self.stream.duration is None:
-            raise FrameError("MP4 缺少视频时长索引，无法安全验证请求时间")
+            raise MediaError("MP4 缺少视频时长索引，无法安全验证请求时间")
         self.duration = float(self.stream.duration * self.timebase)
         self.iterator = None
         self.previous = self.next_frame = None
@@ -3983,7 +4014,7 @@ class FrameDecoder:
 
     def timestamp(self, frame):
         if frame.pts is None:
-            raise FrameError("解码帧缺少 PTS，不能确定真实显示时间")
+            raise MediaError("解码帧缺少 PTS，不能确定真实显示时间")
         return frame.pts * frame.time_base - self.origin
 
     def advance(self):
@@ -4027,7 +4058,7 @@ class FrameDecoder:
             self.next_frame = self.advance()
         self.last_target = target
         if self.previous is None:
-            raise FrameError(f"时间 {target:g} 秒没有可显示的视频帧")
+            raise MediaError(f"时间 {target:g} 秒没有可显示的视频帧")
         return self.previous, float(self.timestamp(self.previous))
 
 
@@ -4041,7 +4072,7 @@ def frame_output_plans(a, part, identity, times, directory):
         hit = None if a.force else cached(path, key)
         exists = path.exists() or sidecar(path).exists()
         if explicit and exists and not hit and not a.force:
-            raise FrameError(f"已有图片无法确认缓存有效，未覆盖：{path}（使用 --force）")
+            raise MediaError(f"已有图片无法确认缓存有效，未覆盖：{path}（使用 --force）")
         if not explicit:
             base, number = path, 1
             while ((path.exists() or sidecar(path).exists()) and not hit and not a.force) or path in occupied:
@@ -4077,6 +4108,12 @@ def cached_frame_duration(plans):
     return duration
 
 
+def local_media_identity(source, stat=None):
+    stat = stat or source.stat()
+    return dict(path_sha256=hashlib.sha256(str(source).encode()).hexdigest(), size=stat.st_size,
+                mtime_ns=stat.st_mtime_ns, ctime_ns=stat.st_ctime_ns, inode=stat.st_ino)
+
+
 def extract_recording_frames(a, source, part, *, client=None):
     """source 是完整本地 Path 或远端 URL；返回稳定的请求级 JSON 对象。"""
     validate_frame_args(a)
@@ -4100,7 +4137,7 @@ def extract_recording_frames(a, source, part, *, client=None):
             after = source.stat()
             if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino) != (
                     before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_ino):
-                raise FrameError("本地视频在提取期间发生变化，输出不可复用；请重新运行")
+                raise MediaError("本地视频在提取期间发生变化，输出不可复用；请重新运行")
 
     try:
         with ExitStack() as stack:
@@ -4108,21 +4145,19 @@ def extract_recording_frames(a, source, part, *, client=None):
                 source = source.resolve()
                 before = source.stat()
                 if source.suffix.lower() != ".mp4" or before.st_size == 0:
-                    raise FrameError("本地来源必须是完整非空 MP4，不能是 .part")
+                    raise MediaError("本地来源必须是完整非空 MP4，不能是 .part")
                 handle = stack.enter_context(source.open("rb"))
                 source_type = "local"
-                identity = {"path_sha256": hashlib.sha256(str(source).encode()).hexdigest(),
-                            "size": before.st_size, "mtime_ns": before.st_mtime_ns,
-                            "ctime_ns": before.st_ctime_ns, "inode": before.st_ino}
+                identity = local_media_identity(source, before)
             else:
-                reader = stack.enter_context(FrameRangeReader(
+                reader = stack.enter_context(MP4RangeReader(
                     source, int(a.max_fetch_mb * 2**20), client=client,
                     **index_cache_options(a)))
                 handle, source_type, identity = reader, "remote", reader.identity
             plans = None
             # 已有输出且所有精确时间均命中时，只验证来源/图片，不打开 MP4 索引。
             # 远端仍先发 Range 探测，只有强 ETag 身份才能跨次命中。
-            if not a.force and not temporary and a.around is None:
+            if not a.force and not temporary and a.window is None:
                 plans = frame_output_plans(a, part, identity, recording_frame_times(a), directory)
                 duration = cached_frame_duration(plans)
                 if duration is not None:
@@ -4136,7 +4171,7 @@ def extract_recording_frames(a, source, part, *, client=None):
             decoder = FrameDecoder(container)
             for sec, _ in a.frame or [(t, a.output) for t in a.at]:
                 if sec >= decoder.duration:
-                    raise FrameError(f"请求时间 {sec:g} 秒超出视频范围 [0, {decoder.duration:g}) 秒")
+                    raise MediaError(f"请求时间 {sec:g} 秒超出视频范围 [0, {decoder.duration:g}) 秒")
             times = [(sec, path) for sec, path in recording_frame_times(a) if sec < decoder.duration]
             if temporary:
                 directory = Path(tempfile.mkdtemp(prefix="zju-frames-")).resolve()
@@ -4173,48 +4208,50 @@ def extract_recording_frames(a, source, part, *, client=None):
             result = result_for(frames, decoder.duration, decoder.seeks, decoder.decoded_frames)
             request = {key: value for key, value in result.items() if key != "frames"}
             for staged, path, record in written:
-                publish_frame_pair(staged, path, dict(record, request=request), a.force)
+                publish_media_pair(staged, path, dict(record, request=request), a.force)
             result["elapsed_sec"] = time.monotonic() - started
             return result
     except Exception as e:
         if reader and reader.last_error:
             raise reader.last_error from None
-        if isinstance(e, FrameError):
+        if isinstance(e, MediaError):
             raise
         # 原始 HTTP/FFmpeg 异常可能携带签名 URL；只返回异常类型。
-        raise FrameError(f"视频帧提取失败（{type(e).__name__}）；请检查视频、输出权限和解码支持") from None
+        raise MediaError(f"视频帧提取失败（{type(e).__name__}）；请检查视频、输出权限和解码支持") from None
 
 
-def recording_frame_source(z, a, root):
+def recording_source(z, a, root, *, audio=False):
     """复用课程查询、标准录播路径及完成清单；不把 .part 当作完整视频。"""
-    local = {}
     if root is not None:
         read_course(root, "classroom", a.course)
         state = DownloadState(root)
+        kinds = ("audio", "recordings") if audio else ("recordings",)
+        local = {}
         for key, rec in state.data.items():
-            if rec.get("kind") == "recordings" and rec.get("sub_id") == a.sub and material_complete(root, key, state):
-                if rec["part"] in local:
-                    raise FrameError("同一分段有多个已登记视频，无法选择")
-                local[rec["part"]] = context_path(root, rec["path"])
-    if a.part in local:
-        return local[a.part], a.part
-    if a.part is None and local:
-        if set(local) == {1} and state.get(f"video:{a.course}:{a.sub}:1").get("part_count") == 1:
-            return local[1], 1
-        raise FrameError("本地有分段录播，请指定 --part（编号与 recording 相同）")
+            if rec["kind"] in kinds and rec["sub_id"] == a.sub and material_complete(root, key, state):
+                identity = rec["kind"], rec["part"]
+                if identity in local:
+                    raise MediaError("同一分段有多个同类文件，无法选择")
+                local[identity] = rec
+        if a.part is None and any(r["part_count"] != 1 for r in local.values()):
+            raise MediaError("本地有分段录播，请指定 --part（编号与 recording 相同）")
+        part = a.part or 1
+        for kind in kinds:
+            if (kind, part) in local:
+                return context_path(root, local[kind, part]["path"]), part
     # 有完整本地来源时不需要认证/API，允许离线读取；否则复用智云认证与查询。
     if getattr(a, "offline", False):
-        raise FrameError("没有可确认完整的本地录播；--offline 禁止远端读取")
+        raise MediaError("没有可确认完整的本地媒体；--offline 禁止远端读取")
     z = z or Zju(classroom_first=True)
     subs = z.course_subs(a.course)
     sub = next((s for s in subs if s["sub_id"] == a.sub), None)
     if sub is None:
-        raise FrameError(f"课程 {a.course} 中没有堂次 {a.sub}")
+        raise MediaError(f"课程 {a.course} 中没有堂次 {a.sub}")
     if sub.get("show") == "no":
-        raise FrameError("该堂次课程已下架，且没有可确认完整的本地录播")
+        raise MediaError("该堂次课程已下架，且没有可确认完整的本地录播")
     catalogue = z.video_catalogue(a.course)
     if a.sub not in catalogue:
-        raise FrameError(f"录播目录缺少堂次 {a.sub}")
+        raise MediaError(f"录播目录缺少堂次 {a.sub}")
     urls = catalogue[a.sub]
     part, url = select_recording_part(urls, a.part)
     return url, part
@@ -4227,7 +4264,7 @@ def cmd_recording_frame(a):
         # 认证过程中若有交互提示，也不能污染 --json 的 stdout。
         from contextlib import redirect_stdout
         with redirect_stdout(sys.stderr):
-            source, part = recording_frame_source(None, a, directory)
+            source, part = recording_source(None, a, directory)
             result = extract_recording_frames(a, source, part)
         if a.json:
             # JSON 转义保留真实路径，且兼容 Windows 重定向时的非 UTF-8 代码页。
@@ -4238,10 +4275,293 @@ def cmd_recording_frame(a):
                 print(f"[{state}] {frame['requested_time_sec']:g}s → {frame['actual_time_sec']:g}s  {frame['path']}")
             log(f"完成：{result['frame_count']} 帧，读取 {result['network']['bytes_received'] / 2**20:.2f} MiB，"
                 f"{result['network']['requests']} 次媒体请求，{result['elapsed_sec']:.2f} 秒")
-    except FrameError as e:
+    except MediaError as e:
         raise ZjuError(str(e)) from None
     except (OSError, ValueError, TypeError) as e:
         raise ZjuError(f"录播帧参数或本地清单读取失败（{type(e).__name__}），请检查课程目录及 .zju/downloads.json") from None
+
+
+def add_clip_arguments(cp):
+    p = cp.add_parser("recording-audio-clip", help="按时间截取 WAV，优先本地 M4A、MP4，否则按需读取远端音轨",
+                      description="时间相对所选分段的音轨起点。默认输出到独立系统临时目录，退出后保留。")
+    course_path_arguments(p)
+    p.add_argument("--course", type=positive_int, help="已有课程目录时可省略")
+    p.add_argument("--sub", type=positive_int, required=True)
+    p.add_argument("--part", type=positive_int, help="多段时必须指定，从 1 开始")
+    p.add_argument("--offline", action="store_true", help="仅使用本地已登记的完整媒体")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--at", type=parse_media_time, help="中心时间，HH:MM:SS.sss 或秒数")
+    mode.add_argument("--start", type=parse_media_time, help="片段起点，搭配 --end")
+    p.add_argument("--end", type=parse_media_time, help="片段终点，不包含该时刻")
+    p.add_argument("--window", type=parse_media_time, help="--at 前后各取多长时间，默认 20 秒")
+    out = p.add_mutually_exclusive_group()
+    out.add_argument("--output", help="完整 .wav 文件路径")
+    out.add_argument("--output-dir", help="自动命名的 WAV 输出目录")
+    p.add_argument("--force", action="store_true", help="覆盖已有片段与元数据")
+    p.add_argument("--json", action="store_true", help="stdout 仅输出结果 JSON")
+    p.add_argument("-j", "--jobs", type=positive_int, default=8, help="远端音频并发上限（默认 8）")
+    p.add_argument("--max-fetch-mb", type=float, default=64, help="远端响应体总预算 MiB（默认 64）")
+    add_index_cache_arguments(p)
+    p.set_defaults(fn=cmd_audio_clip)
+
+
+def clip_interval(a):
+    if a.at is None:
+        if a.window is not None or a.end is None or a.end <= a.start:
+            raise ZjuError("--start 需要更晚的 --end，不能搭配 --window")
+        start, end = a.start, a.end
+    else:
+        if a.end is not None or a.window == 0:
+            raise ZjuError("--at 不能搭配 --end，--window 必须大于 0")
+        center = Decimal(str(a.at))
+        radius = Decimal(str(a.window if a.window is not None else 20))
+        start, end = float(center - radius), float(center + radius)
+    if not math.isfinite(end) or end <= start:
+        raise ZjuError("音频时间范围无效")
+    if not math.isfinite(a.max_fetch_mb * 2**20) or a.max_fetch_mb <= 0:
+        raise ZjuError("--max-fetch-mb 必须是有限正数")
+    if a.output_dir == "" or (a.output is not None and Path(a.output).suffix.lower() != ".wav"):
+        raise ZjuError("请指定非空输出目录或完整 .wav 文件路径")
+    return start, end
+
+
+def clip_packets(stream, start, end, total):
+    """按 PTS 二分定位。AAC 包时长可能抖动，不能按整堂累计样本数寻址。"""
+    entries = stream.index_entries
+    origin = stream.start_time or 0
+    if not len(entries) or stream.codec_context.name != "aac":
+        raise ZjuError("截取需要带音频包索引的 AAC 录播")
+
+    def lower_bound(sec):
+        target = origin + sec / stream.time_base
+        lo, hi = 0, len(entries)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if entries[mid].timestamp < target:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    # 多取前一包及 10 个预热包。相邻帧可能重叠，由实际样本时间决定是否写入。
+    first = max(0, lower_bound(start) - 11)
+    last = lower_bound(end)
+    if last <= first:
+        raise ZjuError("请求区间内没有可用音频样本")
+    packets = []
+    for i in range(first, last):
+        p = entries[i]
+        if (p.size <= 0 or p.pos < 0 or p.pos + p.size > total
+                or (packets and p.pos < packets[-1][0] + packets[-1][1])):
+            raise ZjuError("音频包范围无效")
+        packets.append((p.pos, p.size, p.timestamp))
+    return packets
+
+
+async def fetch_clip_packets(reader, packets, jobs):
+    """只请求所选音频包，按源文件顺序拼接；与初始化共用版本和网络预算。"""
+    ranges = []
+    for pos, size, _ in packets:
+        if ranges and pos == ranges[-1][1] + 1:
+            ranges[-1] = ranges[-1][0], pos + size - 1
+        else:
+            ranges.append((pos, pos + size - 1))
+    groups = list(range_groups(ranges))
+    blocks = [None] * len(groups)
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, headers={"User-Agent": UA},
+                                 timeout=httpx.Timeout(60, connect=6)) as client:
+        source = AudioRanges(client, reader.url)
+        source.total, source.validator = reader.total, reader.validator
+        source.max_bytes = reader.max_bytes - reader.bytes_received
+        if sum(size for _, size, _ in packets) > source.max_bytes:
+            raise ZjuError("音频片段超过 --max-fetch-mb 读取上限")
+
+        async def get(i):
+            first, last = groups[i]
+            blocks[i] = await source.get(ranges[first:last])
+
+        await audio_parallel(range(len(groups)), min(jobs, len(groups)), get)
+        reader.requests += source.requests
+        reader.bytes_received += source.received
+    return memoryview(b"".join(blocks))
+
+
+def write_audio_clip(path, stream, packets, left, right, handle, payload):
+    import av
+    import wave
+
+    codec = stream.codec_context
+    rate, channels = codec.sample_rate, codec.channels
+    origin = stream.start_time or 0
+    convert = av.AudioResampler(format="s16", layout=codec.layout, rate=rate)
+    offset = written = 0
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((channels, 2, rate, 0, "NONE", ""))
+        for pos, size, pts in packets:
+            if payload is None:
+                handle.seek(pos)
+                data = handle.read(size)
+            else:
+                data = payload[offset:offset + size]
+                offset += size
+            if len(data) != size:
+                raise ZjuError("音频包截断")
+            packet = av.Packet(data)
+            packet.pts = packet.dts = pts
+            packet.time_base = stream.time_base
+            for frame in codec.decode(packet):
+                # 每帧独立与 [start, end) 相交。空隙不消耗下一帧的样本，也不补静音。
+                frame_time = (frame.pts - origin) * stream.time_base
+                frame.pts = None
+                for pcm in convert.resample(frame):
+                    drop = max(0, math.ceil((left - frame_time) * rate))
+                    stop = min(pcm.samples, math.ceil((right - frame_time) * rate))
+                    if stop > drop:
+                        # WAV 连续播放，源音轨 PTS 可能抖动。按首尾实际写入的样本报告源位置。
+                        if not written:
+                            actual_start = frame_time + Fraction(drop, rate)
+                        actual_end = frame_time + Fraction(stop, rate)
+                        stride = channels * 2
+                        wav.writeframesraw(bytes(pcm.planes[0])[drop * stride:stop * stride])
+                        written += stop - drop
+                    frame_time += Fraction(pcm.samples, rate)
+    if not written:
+        raise ZjuError("请求区间内没有可用音频样本")
+    return dict(sample_rate=rate, channels=channels, clip_duration_sec=written / rate,
+                actual_start_sec=float(actual_start), actual_end_sec=float(actual_end))
+
+
+def clip_digest(path, key, clip):
+    # 同时校验来源、原始 PTS 和 WAV。时间戳跳变时不能由 WAV 时长反推源区间。
+    data = json.dumps([key, clip, file_hash(path)], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def cached_clip(path, key):
+    import wave
+
+    try:
+        record = json.loads(sidecar(path).read_text(encoding="utf-8"))
+        clip = record["clip"]
+        fields = {"actual_start_sec", "actual_end_sec", "sample_rate", "channels", "clip_duration_sec"}
+        if record["cache_key"] != key or not isinstance(clip, dict) or clip.keys() != fields:
+            return None
+        if (not all(math.isfinite(v) for v in clip.values())
+                or clip["sample_rate"] <= 0 or clip["channels"] <= 0 or clip["clip_duration_sec"] <= 0):
+            return None
+        if record["clip_sha256"] != clip_digest(path, key, clip):
+            return None
+        with wave.open(str(path), "rb") as wav:
+            if (wav.getsampwidth() != 2 or wav.getframerate() != clip["sample_rate"]
+                    or wav.getnchannels() != clip["channels"]
+                    or wav.getnframes() / wav.getframerate() != clip["clip_duration_sec"]):
+                return None
+        return clip
+    except (OSError, ValueError, KeyError, TypeError, EOFError, wave.Error):
+        return None
+
+
+def clip_output(a, directory, part, start, end, key):
+    name = f"{a.course}_{a.sub}_p{part:02d}_{stamp_name(start)}_{stamp_name(end)}.wav"
+    # 只解析父目录，避免 --force 跟随末级链接覆盖源媒体。
+    base = directory / (Path(a.output).name if a.output else name)
+    path, suffix = base, 0
+    while True:
+        if path.is_symlink() or sidecar(path).is_symlink():
+            raise ZjuError(f"音频输出或元数据是符号链接，未覆盖：{path}")
+        if a.force or not (path.exists() or sidecar(path).exists()):
+            return path, None
+        clip = cached_clip(path, key)
+        if clip is not None:
+            return path, clip
+        if a.output:
+            raise ZjuError(f"已有文件无法确认缓存有效，未覆盖：{path}（使用 --force）")
+        suffix += 1
+        path = base.with_name(f"{base.stem}_{suffix}.wav")
+
+
+def extract_audio_clip(a, source, part, interval):
+    import av
+    started = time.monotonic()
+    reader = None
+    local = isinstance(source, Path)
+    try:
+        with ExitStack() as stack:
+            if local:
+                handle = stack.enter_context(source.open("rb"))
+                identity = local_media_identity(source, os.fstat(handle.fileno()))
+            else:
+                reader = stack.enter_context(MP4RangeReader(
+                    source, int(a.max_fetch_mb * 2**20), **index_cache_options(a)))
+                identity, handle = reader.identity, reader
+            container = stack.enter_context(av.open(handle, format="mp4"))
+            if reader and reader.last_error:
+                raise reader.last_error
+            if not container.streams.audio:
+                raise ZjuError("录播没有音轨")
+            stream = container.streams.audio[0]
+            if not stream.duration or stream.duration < 0:
+                raise ZjuError("音轨缺少有效时长")
+            # 保留音轨终点的精确分数，避免浮点回转后 ceil 多取一个 AAC 填充样本。
+            track_end = stream.duration * stream.time_base
+            duration = float(track_end)
+            start, end = interval
+            if (a.at is not None and a.at >= duration) or start >= duration or (a.at is None and end > duration):
+                raise ZjuError(f"请求时间超出音轨范围（时长 {duration:g} 秒）")
+            left = Fraction(str(max(0., start)))
+            right = track_end if end >= duration else Fraction(str(end))
+            temporary = not (a.output or a.output_dir)
+            if temporary:
+                directory = Path(tempfile.mkdtemp(prefix="zju-audio-")).resolve()
+            elif a.output:
+                directory = Path(a.output).expanduser().parent.resolve()
+            else:
+                directory = Path(a.output_dir).expanduser().resolve()
+            key = dict(version=4, source=identity, course_id=a.course, sub_id=a.sub, part=part,
+                       requested_start_sec=start, requested_end_sec=end)
+            path, clip = clip_output(a, directory, part, left, right, key)
+            hit = clip is not None
+            if not hit:
+                packets = clip_packets(stream, left, right, identity["size"])
+                payload = None if local else asyncio.run(fetch_clip_packets(reader, packets, a.jobs))
+                directory.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix=".zju-clip-", dir=directory) as staging:
+                    staged = Path(staging) / path.name
+                    clip = write_audio_clip(staged, stream, packets, left, right, handle, payload)
+                    if local and local_media_identity(source) != identity:
+                        raise ZjuError("截取期间本地文件发生变化")
+                    publish_media_pair(staged, path, dict(cache_key=key, clip_sha256=clip_digest(staged, key, clip),
+                                                          clip=clip), a.force)
+            network = dict(requests=reader.requests if reader else 0,
+                           bytes_received=reader.bytes_received if reader else 0)
+            return dict(course_id=a.course, sub_id=a.sub, part=part, temporary=temporary,
+                        output_dir=str(directory), path=str(path), output_path=str(path), cache_hit=hit,
+                        source_type="local" if local else "remote", source_format=source.suffix.lower()[1:] if local else "mp4",
+                        source_size=identity["size"], duration_sec=duration, requested_start_sec=start,
+                        requested_end_sec=end, network=network,
+                        elapsed_sec=time.monotonic() - started, **clip)
+    except Exception as e:
+        if reader and reader.last_error:
+            raise reader.last_error from None
+        if isinstance(e, (MediaError, ZjuError)):
+            raise
+        raise ZjuError(f"音频截取失败（{type(e).__name__}），请检查媒体及输出路径") from None
+
+
+def cmd_audio_clip(a):
+    from contextlib import redirect_stdout
+    interval = clip_interval(a)
+    root, a.course, _ = resolve_course(a, "classroom", a.course, optional=True)
+    try:
+        with redirect_stdout(sys.stderr):
+            source, part = recording_source(None, a, root, audio=True)
+            result = extract_audio_clip(a, source, part, interval)
+    except MediaError as e:
+        raise ZjuError(str(e)) from None
+    if a.json:
+        print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+    else:
+        print(f"{result['actual_start_sec']:g}s → {result['actual_end_sec']:g}s  {result['path']}")
 
 
 def positive_int(value):
@@ -4386,8 +4706,8 @@ def main():
     course_path_arguments(y)
     y.add_argument("--course", type=positive_int, help="课程 ID；课程目录已登记时可省略")
     y.add_argument("--sub", type=positive_int, required=True)
-    y.add_argument("--at", type=parse_frame_time, required=True)
-    y.add_argument("--window", type=parse_frame_time, default=20., help="前后窗口秒数，默认 20")
+    y.add_argument("--at", type=parse_media_time, required=True)
+    y.add_argument("--window", type=parse_media_time, default=20., help="前后窗口秒数，默认 20")
     y.add_argument("--json", action="store_true")
     y.set_defaults(fn=cmd_classroom_context)
     y = cp.add_parser("sync", help="同步指定课程，或显式 --all；默认 PPT 与 Markdown")
@@ -4423,6 +4743,7 @@ def main():
                 add_index_cache_arguments(y)
         y.set_defaults(fn=cmd_classroom_material)
     add_recording_frame_arguments(cp, cmd_recording_frame)
+    add_clip_arguments(cp)
     a = p.parse_args()
     if a.cmd == "lms" and a.action == "activities" and a.course and a.all:
         p.error("activities 的课程选择不能与 --all 混用")

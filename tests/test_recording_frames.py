@@ -72,7 +72,7 @@ def sequential_frames(path):
 
 def args(**kw):
     data = dict(course=89253, sub=2038840, part=None, at=[1.25], frame=None, output=None,
-                output_dir=None, around=None, interval=None, quality=95, format="jpg",
+                output_dir=None, window=None, interval=None, quality=95, format="jpg",
                 max_fetch_mb=64, max_frames=100, force=False, json=False)
     data.update(kw)
     return argparse.Namespace(**data)
@@ -267,7 +267,7 @@ class Frames(unittest.TestCase):
             # 模拟异常索引/解复用器忽略回退，每次仍返回未来关键帧。
             broken.seek.side_effect = lambda *a, **kw: c.seek(s.start_time + int(56 / s.time_base), **kw)
             decoder = rf.FrameDecoder(broken)
-            with self.assertRaisesRegex(rf.FrameError, "没有可显示"):
+            with self.assertRaisesRegex(rf.MediaError, "没有可显示"):
                 decoder.at(55.95)
             self.assertEqual(broken.seek.call_count, 2)
             self.assertEqual(decoder.decoded_frames, 2)
@@ -275,7 +275,7 @@ class Frames(unittest.TestCase):
     def test_b_vfr_seek_preserves_network_budget_error(self):
         # 越过目标的 seek 在读取期间耗尽预算，不能将网络错误误报为没有显示帧。
         with server(self.vfr_seek) as (url, state):
-            with self.assertRaisesRegex(rf.FrameError, "上限"):
+            with self.assertRaisesRegex(rf.MediaError, "上限"):
                 self.run_frames(url, at=[55.95], no_index_cache=True, max_fetch_mb=3.5)
         self.assertLessEqual(state.sent, 3.5 * 2**20)
         self.assertFalse(list(self.dest.rglob("*.jpg")))
@@ -303,13 +303,13 @@ class Frames(unittest.TestCase):
     def test_bad_range_truncated_changed_and_budget(self):
         for mode, message in [("bad", "Content-Range"), ("short", "不完整"), ("change", "版本已变化")]:
             with self.subTest(mode=mode), server(self.large, mode) as (url, state):
-                with self.assertRaisesRegex(rf.FrameError, message):
+                with self.assertRaisesRegex(rf.MediaError, message):
                     self.run_frames(url, at=[58])
         with server(self.large) as (url, state):
-            with self.assertRaisesRegex(rf.FrameError, "上限"):
+            with self.assertRaisesRegex(rf.MediaError, "上限"):
                 self.run_frames(url, max_fetch_mb=.01)
         self.assertLessEqual(state.sent, .01 * 2**20)
-        with server(self.large) as (url, state), rf.FrameRangeReader(url, 2**20 + 16) as reader:
+        with server(self.large) as (url, state), rf.MP4RangeReader(url, 2**20 + 16) as reader:
             self.assertEqual(len(reader.read(1)), 1)
             reader.seek(2**20)
             self.assertEqual(reader.read(1), b"")
@@ -319,7 +319,7 @@ class Frames(unittest.TestCase):
             self.assertEqual(reader.read(1), b"")
             self.assertEqual(reader.requests, before)
         # 缓存占用不会随整个视频大小增长；重复读取命中已取块。
-        with server(self.large) as (url, state), rf.FrameRangeReader(url) as reader:
+        with server(self.large) as (url, state), rf.MP4RangeReader(url) as reader:
             reader.cache_size = 2 * reader.block_size
             for pos in range(0, min(reader.total, 2**20), reader.block_size):
                 reader.seek(pos)
@@ -341,13 +341,13 @@ class Frames(unittest.TestCase):
             body = Forbidden()
             with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(
                     status, headers={"Location": "https://evil.invalid/?SECRET"}, stream=body))) as client:
-                with self.assertRaisesRegex(rf.FrameError, str(status)) as e:
-                    rf.FrameRangeReader("https://example.invalid/v?SECRET", client=client)
+                with self.assertRaisesRegex(rf.MediaError, str(status)) as e:
+                    rf.MP4RangeReader("https://example.invalid/v?SECRET", client=client)
             self.assertFalse(body.read)
             self.assertNotIn("SECRET", str(e.exception))
 
     def test_contiguous_index_reads_merge_without_more_bytes_or_budget_overrun(self):
-        block = rf.FrameRangeReader.block_size
+        block = rf.MP4RangeReader.block_size
         # 大索引测试只检查真实 Range IO；解码正确性由 H.264 head/tail fixture 验证。
         header = zju.mp4_box(b"ftyp", b"isom" * 4)
         moov = zju.mp4_box(b"moov", b"index" * (block + 1))
@@ -361,7 +361,7 @@ class Frames(unittest.TestCase):
             path.write_bytes(content)
             start = len(header) + (len(media) if tail else 0)
             stop = start + len(index)
-            with server(path, "deferred-count") as (url, state), rf.FrameRangeReader(url, index_cache_dir=None) as reader:
+            with server(path, "deferred-count") as (url, state), rf.MP4RangeReader(url, index_cache_dir=None) as reader:
                 reader.cache_size = 4 * block
                 reader.read(32768)  # 记录 mdat 后 moov 的已知边界。
                 reader.seek(start)
@@ -383,7 +383,7 @@ class Frames(unittest.TestCase):
                 self.assertEqual(reader.bytes_received - before, block)
             # 客户端读完不代表处理请求的线程已更新统计；关闭服务后才核对。
             self.assertEqual(reader.bytes_received, state.sent)
-            with server(path) as (url, _), rf.FrameRangeReader(url, 3 * block + 16) as reader:
+            with server(path) as (url, _), rf.MP4RangeReader(url, 3 * block + 16) as reader:
                 reader.read(32768)
                 reader.seek(start)
                 for _ in range(10):
@@ -396,17 +396,17 @@ class Frames(unittest.TestCase):
         for headers, body in [({"Content-Range": "bytes 0-15/20"}, b"a" * 16),
                               ({"Content-Range": "bytes 0-15/20", "ETag": '"v"', "Content-Length": "17"}, b"a" * 17)]:
             with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(206, headers=headers, content=body))) as client:
-                with self.assertRaises(rf.FrameError):
-                    rf.FrameRangeReader("https://example.invalid/v", client=client)
+                with self.assertRaises(rf.MediaError):
+                    rf.MP4RangeReader("https://example.invalid/v", client=client)
         modified = "Mon, 19 Oct 2026 00:00:00 GMT"
         for etag in ('W/"weak"', 'malformed-unquoted-tag'):
             with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(206, headers={
                     "Content-Range": "bytes 0-15/100", "ETag": etag, "Last-Modified": modified},
                     content=b"0" * 16))) as client:
-                with rf.FrameRangeReader("https://example.invalid/v", client=client) as reader:
+                with rf.MP4RangeReader("https://example.invalid/v", client=client) as reader:
                     self.assertEqual(reader.identity["validator"], ["Last-Modified", modified])
                     self.assertFalse(reader.cache_reusable)
-        with server(self.large) as (url, _), rf.FrameRangeReader(url) as reader:
+        with server(self.large) as (url, _), rf.MP4RangeReader(url) as reader:
             class Partial(httpx.SyncByteStream):
                 def __iter__(self):
                     yield b"1234"
@@ -417,7 +417,7 @@ class Frames(unittest.TestCase):
             with httpx.Client(transport=httpx.MockTransport(response)) as client:
                 reader.client = client
                 before = reader.bytes_received
-                with self.assertRaisesRegex(rf.FrameError, "3 次"):
+                with self.assertRaisesRegex(rf.MediaError, "3 次"):
                     reader._fetch(0, 15)
                 self.assertEqual(reader.bytes_received - before, 12)
 
@@ -430,7 +430,7 @@ class Frames(unittest.TestCase):
             self.assertEqual(image.format, "PNG")
         self.assertTrue(self.run_frames(**kw)["frames"][0]["cache_hit"])
         out.write_bytes(b"unrelated image")
-        with self.assertRaisesRegex(rf.FrameError, "--force"):
+        with self.assertRaisesRegex(rf.MediaError, "--force"):
             self.run_frames(**kw)
         self.assertFalse(self.run_frames(force=True, **kw)["frames"][0]["cache_hit"])
         # 内容或源身份不符时，自动名称生成新文件；显式路径明确报错。
@@ -442,45 +442,45 @@ class Frames(unittest.TestCase):
         copy.write_bytes(self.small.read_bytes())
         self.run_frames(copy, **dict(kw, force=True))
         os.utime(copy, ns=(copy.stat().st_atime_ns, copy.stat().st_mtime_ns + 1000000))
-        with self.assertRaisesRegex(rf.FrameError, "缓存"):
+        with self.assertRaisesRegex(rf.MediaError, "缓存"):
             self.run_frames(copy, **kw)
 
     def test_frame_limits_precede_source_access_and_count_outputs(self):
         oversized = [dict(at=[1] * 101), dict(at=None, frame=[(1, str(self.dest / f"{i}.jpg")) for i in range(101)]),
-                     dict(at=[5], around=5, interval=.01)]
+                     dict(at=[5], window=5, interval=.01)]
         for kw in oversized:
-            with self.subTest(kw=kw), mock.patch.object(rf, "recording_frame_source") as source:
+            with self.subTest(kw=kw), mock.patch.object(rf, "recording_source") as source:
                 with self.assertRaisesRegex(zju.ZjuError, "max-frames"):
                     zju.cmd_recording_frame(args(**kw))
                 source.assert_not_called()
         for value in (0, -1, 1.5, True):
-            with self.assertRaisesRegex(rf.FrameError, "正整数"):
+            with self.assertRaisesRegex(rf.MediaError, "正整数"):
                 rf.validate_frame_args(args(max_frames=value))
         # 普通重复项实际产生不同图片，逐项计数；窗口重叠取并集。
         self.assertEqual(len(rf.recording_frame_times(args(at=[1] * 101, max_frames=101))), 101)
         r = self.run_frames(at=[1] * 3, max_frames=3)
         self.assertEqual(r["frame_count"], 3)
-        r = self.run_frames(at=[1, 1, 2], around=1, interval=1, max_frames=4)
+        r = self.run_frames(at=[1, 1, 2], window=1, interval=1, max_frames=4)
         self.assertEqual([f["requested_time_sec"] for f in r["frames"]], [0, 1, 2, 3])
         # 在获取时长前检查，视频尾裁剪不能绕过请求上限。
-        with self.assertRaisesRegex(rf.FrameError, "max-frames"):
-            self.run_frames(at=[9], around=2, interval=1, max_frames=4)
+        with self.assertRaisesRegex(rf.MediaError, "max-frames"):
+            self.run_frames(at=[9], window=2, interval=1, max_frames=4)
         # 极密采样也不能无限迭代，舍入后重复点直接跳过。
-        with self.assertRaisesRegex(rf.FrameError, "max-frames"):
-            rf.validate_frame_args(args(at=[1], around=1, interval=1e-30))
-        self.assertEqual(rf.recording_frame_times(args(at=[0], around=1e-12, interval=1e-30)), [(0, None)])
+        with self.assertRaisesRegex(rf.MediaError, "max-frames"):
+            rf.validate_frame_args(args(at=[1], window=1, interval=1e-30))
+        self.assertEqual(rf.recording_frame_times(args(at=[0], window=1e-12, interval=1e-30)), [(0, None)])
 
     def test_pair_write_failures_and_force_preserve_original(self):
         path = self.dest / "pair.jpg"
         opts = dict(output_dir=None, output=str(path))
-        with mock.patch.object(rf, "atomic_json", side_effect=OSError("disk full")), self.assertRaises(rf.FrameError):
+        with mock.patch.object(rf, "atomic_json", side_effect=OSError("disk full")), self.assertRaises(rf.MediaError):
             self.run_frames(**opts)
         self.assertFalse(path.exists())
         self.assertFalse(rf.sidecar(path).exists())
         self.assertFalse(list(self.dest.glob(".zju-frame-*")))
         self.run_frames(**opts)
         original, metadata = path.read_bytes(), rf.sidecar(path).read_bytes()
-        with mock.patch.object(rf, "atomic_json", side_effect=OSError("disk full")), self.assertRaises(rf.FrameError):
+        with mock.patch.object(rf, "atomic_json", side_effect=OSError("disk full")), self.assertRaises(rf.MediaError):
             self.run_frames(at=[2], force=True, **opts)
         self.assertEqual((path.read_bytes(), rf.sidecar(path).read_bytes()), (original, metadata))
         # 模拟图片已替换、sidecar rename 失败，必须恢复原来的有效一对文件。
@@ -489,7 +489,7 @@ class Frames(unittest.TestCase):
             if Path(dest) == rf.sidecar(path):
                 raise OSError("sidecar publish failed")
             return replace(src, dest)
-        with mock.patch.object(rf.os, "replace", side_effect=fail_sidecar), self.assertRaises(rf.FrameError):
+        with mock.patch.object(rf.os, "replace", side_effect=fail_sidecar), self.assertRaises(rf.MediaError):
             self.run_frames(at=[2], force=True, **opts)
         self.assertEqual((path.read_bytes(), rf.sidecar(path).read_bytes()), (original, metadata))
         self.assertTrue(self.run_frames(**opts)["frames"][0]["cache_hit"])
@@ -500,7 +500,7 @@ class Frames(unittest.TestCase):
             if Path(dest) == rf.sidecar(other):
                 raise OSError("sidecar publish failed")
             return replace(src, dest)
-        with mock.patch.object(rf.os, "replace", side_effect=fail_new_sidecar), self.assertRaises(rf.FrameError):
+        with mock.patch.object(rf.os, "replace", side_effect=fail_new_sidecar), self.assertRaises(rf.MediaError):
             self.run_frames(output_dir=None, output=str(other))
         self.assertFalse(other.exists())
         self.assertFalse(rf.sidecar(other).exists())
@@ -513,21 +513,21 @@ class Frames(unittest.TestCase):
         record = json.loads(rf.sidecar(path).read_text())
         record["image_sha256"] = "incorrect"
         rf.sidecar(path).write_text(json.dumps(record))
-        with self.assertRaisesRegex(rf.FrameError, "缓存"):
+        with self.assertRaisesRegex(rf.MediaError, "缓存"):
             self.run_frames(**opts)
         self.assertFalse(self.run_frames(force=True, **opts)["frames"][0]["cache_hit"])
         old = path.read_bytes(), rf.sidecar(path).read_bytes()
-        with rf.frame_output_lock(path):
-            with self.assertRaisesRegex(rf.FrameError, "另一进程"):
+        with rf.media_output_lock(path):
+            with self.assertRaisesRegex(rf.MediaError, "另一进程"):
                 self.run_frames(at=[2], force=True, **opts)
         self.assertEqual((path.read_bytes(), rf.sidecar(path).read_bytes()), old)
         # 另一发布者在解码完成后抢先创建文件，必须拒绝而非覆盖/清理它。
         competing = self.dest / "competing.jpg"
-        publish = rf.publish_frame_pair
+        publish = rf.publish_media_pair
         def compete(staged, dest, record, overwrite):
             dest.write_bytes(b"from another process")
             return publish(staged, dest, record, overwrite)
-        with mock.patch.object(rf, "publish_frame_pair", side_effect=compete), self.assertRaises(rf.FrameError):
+        with mock.patch.object(rf, "publish_media_pair", side_effect=compete), self.assertRaises(rf.MediaError):
             self.run_frames(output_dir=None, output=str(competing))
         self.assertEqual(competing.read_bytes(), b"from another process")
 
@@ -537,13 +537,13 @@ class Frames(unittest.TestCase):
                 out = self.dest / f"{mode}.jpg"
                 opts = dict(at=[58], output_dir=None, output=str(out))
                 self.run_frames(url, **opts)  # 弱验证器仍可进行远端读取。
-                with self.assertRaisesRegex(rf.FrameError, "缓存"):
+                with self.assertRaisesRegex(rf.MediaError, "缓存"):
                     self.run_frames(url, **opts)
                 self.assertFalse(self.run_frames(url, force=True, **opts)["frames"][0]["cache_hit"])
-                with rf.FrameRangeReader(url) as reader:
+                with rf.MP4RangeReader(url) as reader:
                     self.assertFalse(reader.cache_reusable)
                     state.modified = "Tue, 20 Oct 2026 00:00:00 GMT"
-                    with self.assertRaisesRegex(rf.FrameError, "版本已变化"):
+                    with self.assertRaisesRegex(rf.MediaError, "版本已变化"):
                         reader._fetch(16, 31)
 
     def test_remote_cache_signed_url_refresh_and_version_change(self):
@@ -556,7 +556,7 @@ class Frames(unittest.TestCase):
             self.assertEqual(second["decode"]["frames"], 0)
             self.assertEqual(second["network"], {"requests": 1, "bytes_received": 16})
             state.version = '"new-version"'
-            with self.assertRaisesRegex(rf.FrameError, "缓存"):
+            with self.assertRaisesRegex(rf.MediaError, "缓存"):
                 self.run_frames(url, **kw)
             self.assertFalse(self.run_frames(url, force=True, **kw)["frames"][0]["cache_hit"])
             self.assertLess(first["network"]["bytes_received"], self.large.stat().st_size)
@@ -605,33 +605,44 @@ class Frames(unittest.TestCase):
         r = self.run_frames(at=None, frame=pair, output_dir=None)
         self.assertEqual([f["path"] for f in r["frames"]], [p for _, p in pair])
         self.assertEqual(rf.frame_arg('1.25=C:\\课程 空格\\a=b.jpg'), (1.25, 'C:\\课程 空格\\a=b.jpg'))
-        with self.assertRaisesRegex(rf.FrameError, "同一个"):
+        with self.assertRaisesRegex(rf.MediaError, "同一个"):
             self.run_frames(at=None, frame=[(1, pair[0][1]), (2, pair[0][1])], output_dir=None)
 
+    def test_window_cli(self):
+        argv = ['zju.py', 'classroom', 'recording-frame', '--course', '1', '--sub', '2', '--at', '3']
+        with mock.patch.object(zju, 'cmd_recording_frame') as run:
+            with mock.patch.object(sys, 'argv', argv + ['--window', '00:00:02', '--interval', '1']):
+                zju.main()
+            a = run.call_args.args[0]
+            self.assertEqual([t for t, _ in zju.recording_frame_times(a)], [1, 2, 3, 4, 5])
+            with mock.patch.object(sys, 'argv', argv + ['--around', '2', '--interval', '1']), self.assertRaises(SystemExit):
+                zju.main()
+
     def test_window_clipping_and_invalid_options_and_times(self):
-        r = self.run_frames(at=[1], around=2, interval=1)
+        r = self.run_frames(at=[1], window=2, interval=1)
         self.assertEqual([f["requested_time_sec"] for f in r["frames"]], [0, 1, 2, 3])
-        for overrides in [dict(at=[10]), dict(at=[1, 2], output="a.jpg"), dict(around=1), dict(interval=1),
+        for overrides in [dict(at=[10]), dict(at=[1, 2], output="a.jpg"), dict(window=1), dict(interval=1),
                           dict(at=None, frame=[(1, "a.jpg")]), dict(quality=0), dict(max_fetch_mb=0),
-                          dict(output_dir=None, output="a.gif"), dict(around=float("nan"), interval=1)]:
-            with self.subTest(overrides=overrides), self.assertRaises(rf.FrameError):
+                          dict(output_dir=None, output="a.gif"), dict(window=float("nan"), interval=1)]:
+            with self.subTest(overrides=overrides), self.assertRaises(rf.MediaError):
                 self.run_frames(**overrides)
         for value in ("-1", "nan", "inf", "01:60:00", "a", "01:01", "00:00:61"):
             with self.assertRaises(argparse.ArgumentTypeError):
-                rf.parse_frame_time(value)
-        self.assertEqual(rf.parse_frame_time("01:23:45.125"), 5025.125)
+                rf.parse_media_time(value)
+        self.assertEqual(rf.parse_media_time("01:23:45.125"), 5025.125)
+        self.assertEqual(rf.parse_media_time("00:01:01.096"), rf.parse_media_time("61.096"))
 
     def test_atomic_encoding_failure(self):
         p = self.dest / "frame.jpg"
         def fail(*a, **kw):
             a[1].write(b"broken")
             raise OSError("disk error")
-        with mock.patch.object(Image.Image, "save", fail), self.assertRaises(rf.FrameError):
+        with mock.patch.object(Image.Image, "save", fail), self.assertRaises(rf.MediaError):
             self.run_frames(output_dir=None, output=str(p))
         self.assertFalse(p.exists())
         self.assertEqual(list(self.dest.iterdir()), [])
         p.write_bytes(b"original")
-        with mock.patch.object(Image.Image, "save", fail), self.assertRaises(rf.FrameError):
+        with mock.patch.object(Image.Image, "save", fail), self.assertRaises(rf.MediaError):
             self.run_frames(output_dir=None, output=str(p), force=True)
         self.assertEqual(p.read_bytes(), b"original")
 
@@ -652,7 +663,7 @@ class Frames(unittest.TestCase):
     def test_failed_publish_keeps_existing_image(self):
         path = self.dest / "exists.jpg"
         path.write_bytes(b"original")
-        with self.assertRaisesRegex(rf.FrameError, "未覆盖"):
+        with self.assertRaisesRegex(rf.MediaError, "未覆盖"):
             self.run_frames(output_dir=None, output=str(path))
         self.assertEqual(path.read_bytes(), b"original")
         self.assertEqual(list(self.dest.iterdir()), [path])
@@ -663,7 +674,7 @@ class Frames(unittest.TestCase):
             r = self.run_frames(output_dir=None, output=str(path))
             self.assert_frame(r, 1.2)
             original = path.read_bytes()
-            with self.assertRaisesRegex(rf.FrameError, "未覆盖"):
+            with self.assertRaisesRegex(rf.MediaError, "未覆盖"):
                 self.run_frames(at=[2], output_dir=None, output=str(path))
             self.assertEqual(path.read_bytes(), original)
             self.assert_frame(self.run_frames(at=[2], output_dir=None, output=str(path), force=True), 2)
@@ -673,7 +684,7 @@ class Frames(unittest.TestCase):
         self.assertEqual(rf.select_recording_part(["one"], None), (1, "one"))
         self.assertEqual(rf.select_recording_part(["one", "two"], 2), (2, "two"))
         for urls, part in [([], None), (["a", "b"], None), (["a"], 2)]:
-            with self.assertRaises(rf.FrameError):
+            with self.assertRaises(rf.MediaError):
                 rf.select_recording_part(urls, part)
         sub = dict(course_id=89253, sub_id=2038840, course_name="课", sub_name="堂")
         z = mock.Mock()
@@ -684,23 +695,23 @@ class Frames(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_bytes(self.small.read_bytes())
         register(zju, self.dest, path, sub, "录播", "mp4")
-        self.assertEqual(zju.recording_frame_source(z, a, self.dest), (path, 1))
+        self.assertEqual(zju.recording_source(z, a, self.dest), (path, 1))
         z.course_subs.assert_not_called()
         z.video_catalogue.assert_not_called()
         path.rename(path.with_suffix(".mp4.part"))
-        self.assertEqual(zju.recording_frame_source(z, a, self.dest), ("remote", 1))
+        self.assertEqual(zju.recording_source(z, a, self.dest), ("remote", 1))
         z.video_catalogue.return_value = {2038840: ["a", "b"]}
-        with self.assertRaisesRegex(rf.FrameError, "--part"):
-            zju.recording_frame_source(z, a, self.dest)
+        with self.assertRaisesRegex(rf.MediaError, "--part"):
+            zju.recording_source(z, a, self.dest)
         # 仅下载了多段中的一段仍不能猜测；明确选段可直接离线使用。
         multi = path.with_name(path.stem + " - 02.mp4")
         multi.write_bytes(self.small.read_bytes())
         register(zju, self.dest, multi, sub, "录播", "mp4", part=2, part_count=2)
         z.reset_mock()
-        self.assertEqual(zju.recording_frame_source(z, args(part=2), self.dest), (multi, 2))
+        self.assertEqual(zju.recording_source(z, args(part=2), self.dest), (multi, 2))
         z.course_subs.assert_not_called()
-        with self.assertRaisesRegex(rf.FrameError, "--part"):
-            zju.recording_frame_source(z, a, self.dest)
+        with self.assertRaisesRegex(rf.MediaError, "--part"):
+            zju.recording_source(z, a, self.dest)
 
     def test_cli_json_temp_survives_process_and_no_sync_writes(self):
         # 真正退出 Python 进程，确认不会被 TemporaryDirectory 生命周期清理。
@@ -708,7 +719,7 @@ class Frames(unittest.TestCase):
 from unittest import mock
 from pathlib import Path
 import zju
-with mock.patch.object(zju, 'recording_frame_source', return_value=(Path(sys.argv[1]), 1)):
+with mock.patch.object(zju, 'recording_source', return_value=(Path(sys.argv[1]), 1)):
     sys.argv = ['zju.py', 'classroom', 'recording-frame', '--library', sys.argv[2], '--course', '89253', '--sub', '2038840', '--at', '1.25', '--json']
     zju.main()
 """

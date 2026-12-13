@@ -26,5 +26,5 @@ jobs:
         run: >-
           uv run --python 3.12
           --with requests --with httpx --with img2pdf --with pillow
-          --with keyring --with numpy --with 'av>=16,<18'
+          --with keyring --with numpy --with 'av>=17.1,<18'
           python -m unittest discover -s tests

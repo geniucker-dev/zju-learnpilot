@@ -146,7 +146,7 @@ class CourseMetadata(unittest.TestCase):
         self.assertEqual(self.metadata(moved)["name"], "改名课程")
         self.assertEqual(self.metadata(moved)["lessons"][0]["files"], before["lessons"][0]["files"])
         self.client.subtitle.assert_not_called(); self.client.ppt_events.assert_not_called()
-        source, part = zju.recording_frame_source(None, Namespace(course=1, sub=11, part=2, offline=True), moved)
+        source, part = zju.recording_source(None, Namespace(course=1, sub=11, part=2, offline=True), moved)
         self.assertTrue(source.is_file());self.assertEqual(part, 2)
         self.assertFalse(self.directory.exists())
 

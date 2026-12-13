@@ -4,6 +4,7 @@ import importlib.util
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from fractions import Fraction
@@ -27,6 +28,21 @@ spec.loader.exec_module(zju)
 
 
 class RangeResponses(unittest.TestCase):
+    def test_clip_budget_covers_concurrent_responses(self):
+        async def run():
+            async def respond(request):
+                await asyncio.sleep(0)
+                return httpx.Response(206, headers={"ETag": '"same"', "Content-Range": "bytes 0-3/100"},
+                                      content=b"abcd")
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                source = zju.AudioRanges(client, "https://example.com/a.mp4")
+                source.max_bytes = 7
+                results = await asyncio.gather(source.get([(0, 3)]), source.get([(0, 3)]), return_exceptions=True)
+                self.assertIn(b"abcd", results)
+                self.assertTrue(any(isinstance(v, zju.ZjuError) and 'max-fetch-mb' in str(v) for v in results))
+                self.assertEqual(source.received, 4)
+        asyncio.run(run())
+
     def test_shared_version_checks_missing_changed_weak_and_redirect(self):
         for second in ({"ETag": '"v2"'}, {}, {"ETag": 'W/"v1"'},
                        {"Last-Modified": "Thu, 01 Jan 2026 00:00:00 GMT"}):
@@ -260,7 +276,7 @@ import zju
 url,mode,out,*options=sys.argv[1:]
 if mode=='frame':
  zju.Zju=lambda **kw:None
- zju.recording_frame_source=lambda *a:(url,1)
+ zju.recording_source=lambda *a:(url,1)
  sys.argv=['zju.py','classroom','recording-frame','--course','1','--sub','2','--at','1.25',
            '--output-dir',out,'--json',*options]
 else:
@@ -389,6 +405,206 @@ zju.main()
                     zju.make_audio(None, source, local)
                     download.assert_not_called()
                 self.assertEqual(self.audio_hash(local), self.audio_hash(out))
+
+    def test_clip_local_priority_window_part_and_cache(self):
+        root = self.cache.parent / 'course'
+        initialize(zju, root)
+        sub = dict(course_id=1, sub_id=2)
+        video, audio = root / 'source.mp4', root / 'track.m4a'
+        video.write_bytes(self.video.read_bytes())
+        register(zju, root, video, sub, "录播", "mp4")
+        zju.make_audio(None, video, audio)
+        register(zju, root, audio, sub, "音频", "m4a")
+        original = {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        target = self.cache.parent / '临时 输出' / 'a.wav'
+        def run(*opts, fail=False):
+            cmd = [sys.executable, zju.__file__, 'classroom', 'recording-audio-clip',
+                   '--course-dir', str(root), '--sub', '2', '--offline', '--json', *opts]
+            result = subprocess.run(cmd, capture_output=True, encoding='utf-8', env=dict(os.environ, PYTHONUTF8='1'))
+            if fail:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(result.stdout)
+                return result.stderr
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        args = ['--at', '00:00:01.125', '--output', str(target)]
+        r = run(*args)
+        self.assertEqual(r['source_format'], 'm4a')
+        self.assertEqual(r['network'], {'requests': 0, 'bytes_received': 0})
+        self.assertEqual((r['actual_start_sec'], r['actual_end_sec']), (0, 21.125))
+        self.assertTrue(run(*args)['cache_hit'])
+        wav = target.read_bytes()
+        target.write_bytes(b'broken')
+        self.assertIn('未覆盖', run(*args, fail=True))
+        self.assertFalse(run(*args, '--force')['cache_hit'])
+        self.assertEqual(target.read_bytes(), wav)
+        self.assertEqual(original, {p: p.read_bytes() for p in root.rglob('*') if p.is_file()})
+        audio.rename(audio.with_suffix('.m4a.part'))
+        r = run('--start', '0', '--end', '21.125')
+        self.assertTrue(r['temporary'])
+        self.addCleanup(shutil.rmtree, r['output_dir'])
+        self.assertEqual(r['source_format'], 'mp4')
+        self.assertEqual(Path(r['path']).read_bytes(), wav)
+        register(zju, root, video, sub, "录播", "mp4", part_count=2)
+        self.assertIn('--part', run(*args, fail=True))
+        r = run('--part', '1', '--at', '39', '--window', '2', '--output-dir', str(target.parent))
+        self.assertEqual(r['actual_end_sec'], r['duration_sec'])
+        self.assertIn('1_2_p01_', Path(r['path']).name)
+        self.assertIn('--offline', run('--part', '2', *args, fail=True))
+        for opts in [('--at','40'), ('--start','0','--end','50'), ('--at','1','--window','0'),
+                     ('--start','1'), ('--at','2','--end','3'), ('--start','2','--end','1'),
+                     ('--at','1','--output','a.mp3'), ('--at','2','--start','1')]:
+            run('--part','1',*opts,fail=True)
+
+    def test_clip_force_preserves_symlink_target(self):
+        root = self.cache.parent
+        audio = root / 'track.m4a'
+        zju.make_audio(None, self.video, audio)
+        original = audio.read_bytes()
+        alias = root / 'alias.wav'
+        try:
+            alias.symlink_to(audio)
+        except OSError as exc:
+            self.skipTest(f"无法创建符号链接：{exc}")
+        args = Namespace(course=1, sub=2, at=None, output=str(alias), output_dir=None, force=True)
+        with self.assertRaisesRegex(zju.ZjuError, '符号链接'):
+            zju.extract_audio_clip(args, audio, 1, (1, 3))
+        self.assertEqual(audio.read_bytes(), original)
+        self.assertTrue(alias.is_symlink())
+        self.assertFalse(zju.sidecar(audio).exists())
+
+    def test_clip_44100_exact_track_end_excludes_aac_padding(self):
+        import wave
+        rate = 44100
+        audio = self.cache.parent / 'tail.m4a'
+        with av.open(str(audio), 'w') as dst:
+            stream = dst.add_stream('aac', rate=rate)
+            stream.layout = 'mono'
+            for i in range(105):
+                frame = av.AudioFrame.from_ndarray(np.full((1, 1024), .01, np.float32),
+                                                   format='fltp', layout='mono')
+                frame.sample_rate, frame.pts, frame.time_base = rate, i * 1024, Fraction(1, rate)
+                for packet in stream.encode(frame):
+                    dst.mux(packet)
+            for packet in stream.encode():
+                dst.mux(packet)
+        with av.open(str(audio)) as src:
+            stream = src.streams.audio[0]
+            duration = stream.duration * stream.time_base
+        args = Namespace(course=1, sub=2, output=None, output_dir=str(self.cache.parent), force=False)
+        for args.at, interval in [(1., (-19., 21.)), (None, (0., float(duration)))]:
+            result = zju.extract_audio_clip(args, audio, 1, interval)
+            with wave.open(result['path']) as wav:
+                self.assertEqual(wav.getnframes(), duration * rate)
+            self.assertEqual(result['actual_end_sec'], result['duration_sec'])
+
+    def test_clip_pts_gap_and_wav_cache_validation(self):
+        root = self.cache.parent
+        audio = root / 'gap.m4a'
+        # 保留原 AAC 样本，在 2 秒处插入 50 ms 时间戳跳变。
+        with av.open(str(self.video)) as src, av.open(str(audio), 'w') as dst:
+            stream = dst.add_stream_from_template(src.streams.audio[0])
+            for packet in src.demux(audio=0):
+                if packet.pts is None:
+                    continue
+                if packet.pts >= 64000:
+                    packet.pts += 1600
+                    packet.dts += 1600
+                packet.stream = stream
+                dst.mux(packet)
+        target = root / 'clip.wav'
+        args = Namespace(course=1, sub=2, at=None, output=str(target), output_dir=None, force=False)
+        def extract():
+            return zju.extract_audio_clip(args, audio, 1, (1, 3))
+        result = extract()
+        self.assertEqual(result['actual_start_sec'], 1)
+        self.assertEqual(result['actual_end_sec'], 3)
+        self.assertEqual(result['clip_duration_sec'], 1.95)
+        self.assertTrue(extract()['cache_hit'])
+        meta = zju.sidecar(target)
+        original = meta.read_text(encoding='utf-8')
+        for field, value in [('channels', 2), ('sample_rate', 16000), ('clip_duration_sec', 10)]:
+            data = json.loads(original)
+            data['clip'][field] = value
+            data['clip_sha256'] = zju.clip_digest(target, data['cache_key'], data['clip'])
+            meta.write_text(json.dumps(data), encoding='utf-8')
+            with self.subTest(field=field), self.assertRaisesRegex(zju.ZjuError, '未覆盖'):
+                extract()
+        # 请求落在时间戳跳变的空隙里，实际起点晚于请求，但仍可复用。
+        args.output = str(root / 'inside-gap.wav')
+        def inside_gap():
+            return zju.extract_audio_clip(args, audio, 1, (2.04, 3))
+        self.assertEqual(inside_gap()['actual_start_sec'], 2.066)
+        self.assertTrue(inside_gap()['cache_hit'])
+
+    def test_clip_large_pts_gap_only_writes_in_range_samples(self):
+        import wave
+        audio = self.cache.parent / 'jump.m4a'
+        with av.open(str(self.video)) as src, av.open(str(audio), 'w') as dst:
+            stream = dst.add_stream_from_template(src.streams.audio[0])
+            for packet in src.demux(audio=0):
+                if packet.pts is None:
+                    continue
+                if packet.pts >= 64000:
+                    # 先跳过 3 秒，再让后续两帧的样本时间重叠 16 ms。
+                    shift = 96000 if packet.pts < 96000 else 96000 - 512
+                    packet.pts += shift
+                    packet.dts += shift
+                packet.stream = stream
+                dst.mux(packet)
+        with av.open(str(audio)) as src:
+            frames = [(f.pts, f.to_ndarray().reshape(-1)) for f in src.decode(audio=0)]
+        args = Namespace(course=1, sub=2, at=None, output=None, output_dir=str(self.cache.parent),
+                         force=False, jobs=2, max_fetch_mb=4)
+        type(self).data = audio.read_bytes()
+        for start, end in [(1, 7), (5, 6), (2, 3), (2.016, 5.016), (5.016, 5.017), (5.995, 6.002)]:
+            left, right = round(start * 32000), round(end * 32000)
+            parts = [(max(left, pts), samples[max(0, left-pts):right-pts])
+                     for pts, samples in frames if pts < right and pts + len(samples) > left]
+            for source in (audio, self.url):
+                with self.subTest(start=start, end=end, remote=source == self.url):
+                    if not parts:
+                        with self.assertRaisesRegex(zju.ZjuError, '没有可用音频样本'):
+                            zju.extract_audio_clip(args, source, 1, (start, end))
+                        continue
+                    result = zju.extract_audio_clip(args, source, 1, (start, end))
+                    self.assertEqual(result['actual_start_sec'], parts[0][0] / 32000)
+                    self.assertEqual(result['actual_end_sec'], (parts[-1][0] + len(parts[-1][1])) / 32000)
+                    with wave.open(result['path']) as wav:
+                        pcm = np.frombuffer(wav.readframes(wav.getnframes()), '<i2')
+                    expected = np.concatenate([samples for _, samples in parts])
+                    np.testing.assert_allclose(pcm, expected * 32768, atol=2)
+
+    def test_clip_multirange_matches_sequential_pcm_and_rejects_changes(self):
+        import wave
+        root = self.cache.parent
+        args = Namespace(course=1, sub=2, at=None, output=None, output_dir=str(root),
+                         max_fetch_mb=4, jobs=3, force=False)
+        with av.open(str(self.video)) as c:
+            reference = np.concatenate([f.to_ndarray().reshape(-1) for f in c.decode(audio=0)])
+        for file in (self.video, self.tail):
+            type(self).data = file.read_bytes()
+            type(self).validators = {"ETag": '"' + file.name + '"'}
+            with mock.patch.object(zju.MP4RangeReader, 'block_size', 8192):
+                r = zju.extract_audio_clip(args, self.url, 1, (10.123, 12.625))
+                hit = zju.extract_audio_clip(args, self.url, 1, (10.123, 12.625))
+            self.assertTrue(hit['cache_hit'])
+            self.assertGreater(r['network']['requests'], hit['network']['requests'])
+            self.assertLess(r['network']['bytes_received'], len(type(self).data))
+            with wave.open(r['path']) as w:
+                self.assertEqual((w.getframerate(), w.getnchannels(), w.getsampwidth()), (32000, 1, 2))
+                samples = np.frombuffer(w.readframes(w.getnframes()), '<i2')
+            expected = reference[round(10.123*32000):round(12.625*32000)]
+            np.testing.assert_allclose(samples, expected * 32768, atol=2)
+            self.assertEqual((r['actual_start_sec'],r['actual_end_sec']), (10.123,12.625))
+        args.max_fetch_mb = 0.001
+        with self.assertRaisesRegex(zju.MediaError, 'max-fetch-mb'):
+            zju.extract_audio_clip(args, self.url, 1, (1, 2))
+        type(self).requests = 0
+        type(self).change_version = True
+        args.max_fetch_mb = 4
+        with self.assertRaisesRegex(zju.MediaError, '变化'):
+            zju.extract_audio_clip(args, self.url, 1, (1, 2))
 
     def test_long_offsets_keep_range_headers_below_server_limit(self):
         import array

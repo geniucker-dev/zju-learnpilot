@@ -64,18 +64,18 @@ class IndexCache(unittest.TestCase):
 
     def test_cache_options_validate_before_any_source_access_and_windows_lock(self):
         for value in (0, -1, 1.5, True):
-            with mock.patch.object(zju, "recording_frame_source") as source:
+            with mock.patch.object(zju, "recording_source") as source:
                 with self.assertRaisesRegex(zju.ZjuError, "index-cache-mb"):
                     zju.cmd_recording_frame(fixture.args(index_cache_mb=value))
                 source.assert_not_called()
-        with self.assertRaisesRegex(zju.FrameError, "不能为空"):
+        with self.assertRaisesRegex(zju.MediaError, "不能为空"):
             zju.validate_frame_args(fixture.args(index_cache_dir=""))
         path = self.root / "lock-target"
         calls = []
         win = SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0,
                               locking=lambda fd, operation, size: calls.append((operation, size)))
         with mock.patch.dict(sys.modules, msvcrt=win), mock.patch.object(zju.os, "name", "nt"):
-            with zju.frame_output_lock(path):
+            with zju.media_output_lock(path):
                 self.assertEqual(calls, [(2, 1)])
         self.assertEqual(calls, [(2, 1), (0, 1)])
 
@@ -157,7 +157,7 @@ sys.stdin.read(1)
         self.assertEqual(recovered.read(32, 32 + len(self.moov) - 1), self.moov)
 
     def test_range_reuse_head_tail_budget_and_weak_validator(self):
-        block = zju.FrameRangeReader.block_size
+        block = zju.MP4RangeReader.block_size
         header = zju.mp4_box(b"ftyp", b"isom" * 4)
         index = zju.mp4_box(b"moov", zju.mp4_box(b"free", b"i" * (3 * block)))
         media = zju.mp4_box(b"mdat", b"m" * (3 * block))
@@ -169,7 +169,7 @@ sys.stdin.read(1)
             with fixture.server(path) as (url, state):
                 amounts = []
                 for run in range(2):
-                    with zju.FrameRangeReader(url, index_cache_dir=self.root / "range-cache") as reader:
+                    with zju.MP4RangeReader(url, index_cache_dir=self.root / "range-cache") as reader:
                         reader.read(32)
                         reader.seek(start)
                         self.assertEqual(reader.read(len(index)), index)
@@ -181,20 +181,20 @@ sys.stdin.read(1)
                 with cache_file.open("r+b") as f:
                     f.seek(zju.MP4IndexCache.header_size + 100)
                     f.write(b"BAD")
-                with zju.FrameRangeReader(url, index_cache_dir=self.root / "range-cache") as reader:
+                with zju.MP4RangeReader(url, index_cache_dir=self.root / "range-cache") as reader:
                     reader.read(32)
                     reader.seek(start)
                     self.assertEqual(reader.read(len(index)), index)
                     self.assertIsNone(reader.last_error)
-                with zju.FrameRangeReader(url, 16, index_cache_dir=self.root / "range-cache") as reader:
+                with zju.MP4RangeReader(url, 16, index_cache_dir=self.root / "range-cache") as reader:
                     self.assertEqual(reader.read(32), b"")
                     self.assertIsNotNone(reader.last_error)
                     self.assertEqual(reader.bytes_received, 16)
                 state.version = '"new"'
-                with zju.FrameRangeReader(url, index_cache_dir=self.root / "range-cache") as reader:
+                with zju.MP4RangeReader(url, index_cache_dir=self.root / "range-cache") as reader:
                     self.assertIsNone(reader.index_cache.entry)
                 state.mode = "modified"
-                with zju.FrameRangeReader(url, index_cache_dir=self.root / "weak-cache") as reader:
+                with zju.MP4RangeReader(url, index_cache_dir=self.root / "weak-cache") as reader:
                     self.assertIsNone(reader.index_cache)
                 self.assertFalse((self.root / "weak-cache").exists())
         for p in (self.root / "range-cache").rglob("*.idx"):
@@ -204,7 +204,7 @@ sys.stdin.read(1)
         code = """import sys
 from unittest import mock
 import zju
-with mock.patch.object(zju,'recording_frame_source',return_value=(sys.argv[1],1)):
+with mock.patch.object(zju,'recording_source',return_value=(sys.argv[1],1)):
  sys.argv=['zju.py','classroom','recording-frame','--course','1','--sub','2','--at',sys.argv[2],
            '--index-cache-dir',sys.argv[3],'--output-dir',sys.argv[4],'--json']
  zju.main()
@@ -258,8 +258,8 @@ class FrameAuthentication(unittest.TestCase):
         detail = {"data": {"title": "course", "sub_list": {"y": {"m": {"w": [
             {"id": 2, "sub_title": "lesson", "show": "no"}]}}}}}
         with mock.patch.object(c.s, "request", side_effect=[self.response(), self.response(data=detail)]) as request:
-            with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(zju.FrameError, "下架"):
-                zju.recording_frame_source(c, fixture.args(course=1, sub=2), None)
+            with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(zju.MediaError, "下架"):
+                zju.recording_source(c, fixture.args(course=1, sub=2), None)
         self.assertEqual(request.call_count, 2)
         c.login.assert_not_called()
         c.courses_alive.assert_not_called()
@@ -313,7 +313,7 @@ class FrameAuthentication(unittest.TestCase):
         with mock.patch.object(c.s, "request", side_effect=replies) as request, \
                 mock.patch.object(zju, "get_credentials", return_value=("test", "password")), \
                 tempfile.TemporaryDirectory() as root:
-            result = zju.recording_frame_source(c, fixture.args(course=1, sub=2), None)
+            result = zju.recording_source(c, fixture.args(course=1, sub=2), None)
         self.assertEqual(result, ("https://video.example/part.mp4", 1))
         self.assertEqual(request.call_count, 4)
         c.login.assert_called_once()
