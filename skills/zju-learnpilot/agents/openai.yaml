@@ -1,4 +1,4 @@
 interface:
   display_name: "ZJU LearnPilot"
-  short_description: "结合浙大课程转写、课件与录播画面学习知识点，并查询和同步课程资料"
-  default_prompt: "使用 $zju-learnpilot 从我的本地浙大课程资料中定位相关讲解，并结合课件解释这个知识点。"
+  short_description: "浙大课程辅助学习与资料工具：对照课件、转写与录播讲解知识点，查询作业并同步资料"
+  default_prompt: "使用 $zju-learnpilot 结合我的课程资料和课堂转写、课件，找出这个知识点在课上是怎么讲的并解释清楚。"
